@@ -483,6 +483,27 @@ impl RetainedLayerCache {
             height: h as i32,
         };
         let total_px = (w as f64 * h as f64).max(1.0);
+        // HiDPI 物理像素缓冲（例如 2x Retina 下 w = 2 * logical_w）时将逻辑脏矩形缩放至物理缓冲像素空间，
+        // 保证静态/动态/瞬态三层局部恢复与 wl_surface.damage_buffer 100% 位精确！
+        let scale_x = if static_stamp.width > 0 {
+            (w as f32 / static_stamp.width as f32).clamp(1.0, 8.0)
+        } else {
+            1.0
+        };
+        let scale_y = if static_stamp.height > 0 {
+            (h as f32 / static_stamp.height as f32).clamp(1.0, 8.0)
+        } else {
+            1.0
+        };
+        let pad_px = 4.0 * scale_x.max(scale_y);
+        let to_phys = |r: RectF| -> Option<PhysicalRect> {
+            rectf_to_clamped_physical(
+                RectF::new(r.x * scale_x, r.y * scale_y, r.w * scale_x, r.h * scale_y),
+                pad_px,
+                w,
+                h,
+            )
+        };
 
         // 禁用缓存模式：三层按顺序从零全屏重建（用于位精确对照与低内存回退）
         if !self.enabled {
@@ -598,10 +619,7 @@ impl RetainedLayerCache {
                 self.dynamic_sweep = None;
                 let dyn_raw =
                     build_dynamic(ctx, du, do_, &mut self.dynamic_panels, &mut self.dynamic_sweep);
-                let cur_dyn: Vec<PhysicalRect> = dyn_raw
-                    .iter()
-                    .filter_map(|&r| rectf_to_clamped_physical(r, 4.0, w, h))
-                    .collect();
+                let cur_dyn: Vec<PhysicalRect> = dyn_raw.iter().filter_map(|&r| to_phys(r)).collect();
 
                 // 3. Transient Layer（拷贝基准至输出缓冲并叠加瞬态层）
                 underlay.data_mut().copy_from_slice(du.data());
@@ -610,10 +628,8 @@ impl RetainedLayerCache {
                 panels.extend_from_slice(&self.dynamic_panels);
                 *sweep = self.dynamic_sweep;
                 let trans_raw = build_transient(ctx, underlay, overlay, panels);
-                let cur_trans: Vec<PhysicalRect> = trans_raw
-                    .iter()
-                    .filter_map(|&r| rectf_to_clamped_physical(r, 4.0, w, h))
-                    .collect();
+                let cur_trans: Vec<PhysicalRect> =
+                    trans_raw.iter().filter_map(|&r| to_phys(r)).collect();
 
                 self.final_panels.clear();
                 self.final_panels.extend_from_slice(panels);
@@ -715,10 +731,7 @@ impl RetainedLayerCache {
             let dyn_raw =
                 build_dynamic(ctx, du, do_, &mut self.dynamic_panels, &mut self.dynamic_sweep);
             let cur_dyn = merge_or_dedup_rects(
-                &dyn_raw
-                    .iter()
-                    .filter_map(|&r| rectf_to_clamped_physical(r, 4.0, w, h))
-                    .collect::<Vec<_>>(),
+                &dyn_raw.iter().filter_map(|&r| to_phys(r)).collect::<Vec<_>>(),
             );
 
             // 3. 将本帧变化的（旧动态 ∪ 新动态 ∪ 旧瞬态）同步到输出缓冲
@@ -750,7 +763,7 @@ impl RetainedLayerCache {
             let cur_trans = merge_or_dedup_rects(
                 &trans_raw
                     .iter()
-                    .filter_map(|&r| rectf_to_clamped_physical(r, 4.0, w, h))
+                    .filter_map(|&r| to_phys(r))
                     .collect::<Vec<_>>(),
             );
 
@@ -839,7 +852,7 @@ impl RetainedLayerCache {
         let cur_trans = merge_or_dedup_rects(
             &trans_raw
                 .iter()
-                .filter_map(|&r| rectf_to_clamped_physical(r, 4.0, w, h))
+                .filter_map(|&r| to_phys(r))
                 .collect::<Vec<_>>(),
         );
 

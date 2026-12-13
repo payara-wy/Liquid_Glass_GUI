@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
@@ -11,6 +13,8 @@ pub enum GlassRendererError {
     Vk(#[from] vk::Result),
     #[error("Instance range [{0}..{1}) exceeds SSBO capacity {2}")]
     CapacityExceeded(usize, usize, usize),
+    #[error("Invalid glass renderer configuration: {0}")]
+    InvalidConfig(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +52,7 @@ pub struct LiquidGlassRenderer {
     max_instances: usize,
     mip_lod_bias: f32,
     sharp_bicubic: bool,
+    has_custom_sharp_backdrop: AtomicBool,
     ssbo_buffer: vk::Buffer,
     ssbo_memory: vk::DeviceMemory,
     ssbo_ptr: *mut GlassInstance,
@@ -166,7 +171,20 @@ impl LiquidGlassRenderer {
             pipeline: None,
         };
 
-        let ssbo_size = (config.max_instances * std::mem::size_of::<GlassInstance>()) as vk::DeviceSize;
+        if config.max_instances == 0 {
+            return Err(GlassRendererError::InvalidConfig(
+                "max_instances must be >= 1 (VUID-VkBufferCreateInfo-size-00912)",
+            ));
+        }
+        let ssbo_bytes = config
+            .max_instances
+            .checked_mul(std::mem::size_of::<GlassInstance>())
+            .ok_or(GlassRendererError::InvalidConfig(
+                "max_instances * size_of::<GlassInstance>() overflowed usize",
+            ))?;
+        let ssbo_size = vk::DeviceSize::try_from(ssbo_bytes).map_err(|_| {
+            GlassRendererError::InvalidConfig("SSBO byte size exceeds VkDeviceSize")
+        })?;
         let buf_info = vk::BufferCreateInfo::default()
             .size(ssbo_size)
             .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
@@ -350,6 +368,7 @@ impl LiquidGlassRenderer {
             max_instances: config.max_instances,
             mip_lod_bias: 0.0,
             sharp_bicubic: true,
+            has_custom_sharp_backdrop: AtomicBool::new(false),
             ssbo_buffer,
             ssbo_memory,
             ssbo_ptr,
@@ -374,6 +393,8 @@ impl LiquidGlassRenderer {
     }
 
     /// 当输出分辨率变化并重建 `BackdropMipPyramid` 后调用，重新绑定纹理描述符（无需重建管线）。
+    /// 若调用方未通过 [`Self::bind_sharp_backdrop`] 绑定自定义锐利背景，则同步更新 `binding = 2`（`uBackdropSharp`），
+    /// 防止独立使用本库时因 `BackdropMipPyramid` 销毁旧视图而产生 Vulkan 悬垂描述符访问。
     ///
     /// # Safety
     /// 调用前必须确保 GPU 不再使用当前 `descriptor_set`（例如已完成上一帧 Fence 等待）。
@@ -382,12 +403,28 @@ impl LiquidGlassRenderer {
             .sampler(backdrop.sampler)
             .image_view(backdrop.full_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write = [vk::WriteDescriptorSet::default()
-            .dst_set(self.descriptor_set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&img_info)];
-        self.device.update_descriptor_sets(&write, &[]);
+        if self.has_custom_sharp_backdrop.load(Ordering::Acquire) {
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(self.descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)];
+            self.device.update_descriptor_sets(&write, &[]);
+        } else {
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.descriptor_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.descriptor_set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_info),
+            ];
+            self.device.update_descriptor_sets(&writes, &[]);
+        }
     }
 
     /// 绑定原生全分辨率锐利背景视图（`binding = 2`），供 `MipScale::Half` 模式下 `rawLod < 1.0` 的清澈透镜零损耗直采。
@@ -405,6 +442,7 @@ impl LiquidGlassRenderer {
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(&img_info)];
         self.device.update_descriptor_sets(&write, &[]);
+        self.has_custom_sharp_backdrop.store(true, Ordering::Release);
     }
 
     /// 将当前帧全部可见玻璃写入 Host-Coherent SSBO 的指定分片偏移位置（推荐多帧并发时配合 frame_slot 使用）。

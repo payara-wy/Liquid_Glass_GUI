@@ -16,7 +16,10 @@ pub mod protocol_emit;
 pub mod retained_cache;
 pub mod theme;
 
-pub use canvas::{IconKind, KitPainter, KitPainterConfig, TextCacheStats};
+pub use canvas::{
+    current_render_scale, push_render_scale, IconKind, KitPainter, KitPainterConfig,
+    RenderScaleGuard, TextCacheStats,
+};
 pub use smithay_liquid_glass::FontLoadMode;
 pub use components::*;
 pub use physics::{

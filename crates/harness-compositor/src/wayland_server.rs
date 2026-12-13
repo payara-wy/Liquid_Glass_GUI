@@ -34,7 +34,7 @@ pub const MAX_BUFFER_DIM: usize = 8_192;
 const MAX_SHM_POOL_SIZE: usize = 256 * 1024 * 1024;
 const MAX_TOTAL_SHM_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ACTIVE_SHM_POOLS: usize = 64;
-const MAX_CLIENT_SHM_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CLIENT_SHM_BYTES: usize = 320 * 1024 * 1024;
 const MAX_CLIENT_SHM_POOLS: usize = 16;
 const MAX_POOLED_PIXEL_BUF_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BOUND_OUTPUTS: usize = 64;
@@ -404,6 +404,7 @@ struct ShmPoolInner {
 pub enum ShmCopyError {
     InvalidBounds,
     TruncatedSigbus,
+    OutOfMemory,
 }
 
 impl ShmPoolData {
@@ -623,6 +624,11 @@ impl ShmPoolData {
             return Err(ShmCopyError::InvalidBounds);
         }
 
+        out.clear();
+        if out.capacity() < total {
+            out.try_reserve_exact(total)
+                .map_err(|_| ShmCopyError::OutOfMemory)?;
+        }
         out.resize(total, 0);
         let mut do_copy = || {
             if stride == row_bytes {
@@ -786,6 +792,8 @@ pub struct CommittedFrame {
     pub overlay_buffer_seq: u64,
     pub width: u32,
     pub height: u32,
+    /// 客户端通过 `wl_surface.set_buffer_scale` 声明的整数 HiDPI 缓冲缩放系数（默认 1）
+    pub buffer_scale: u32,
     /// 前景覆盖层 BGRA8 Premultiplied Alpha 像素（`wl_shm` 路径，零拷贝共享引用）
     pub bgra_pixels: Arc<Vec<u8>>,
     /// 可选前景零拷贝 DMA-BUF 缓冲区（真机 GPU 通过 `zwp_linux_dmabuf_v1` 提交时非空）
@@ -810,6 +818,16 @@ pub struct CommittedFrame {
     pub glass_instances: Vec<GlassInstance>,
     pub sweep: SweepWaveParams,
     pub damage_rects: Vec<PhysicalRect>,
+}
+
+impl CommittedFrame {
+    /// 返回表面在 Wayland 逻辑坐标系下的尺寸（物理缓冲像素尺寸 ÷ `buffer_scale`），
+    /// 供 Pass 3 液态玻璃坐标系、Pass 5 色波坐标系及 `wl_pointer` 鼠标命中映射共享。
+    #[inline]
+    pub fn logical_size(&self) -> (u32, u32) {
+        let s = self.buffer_scale.max(1);
+        ((self.width / s).max(1), (self.height / s).max(1))
+    }
 }
 
 pub struct CompositorState {
@@ -1470,6 +1488,12 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                             "wl_shm buffer bounds or stride invalid",
                                         );
                                     }
+                                    Err(ShmCopyError::OutOfMemory) => {
+                                        eprintln!(
+                                            "[WaylandCompositor] warning: host OOM copying underlay wl_shm ({}x{}); dropping frame gracefully",
+                                            buf_data.width, buf_data.height
+                                        );
+                                    }
                                 }
                                 // SHM 像素已在 CPU 侧完整拷贝，可安全释放上一份 SHM 缓冲区
                                 if let Some(prev) = state.last_underlay_shm_buffer.replace(buf) {
@@ -1550,6 +1574,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                     .collect();
 
                 state.set_active_surface(resource);
+                let committed_buf_scale = committed_scale.max(1) as u32;
 
                 match next_buf {
                     PendingBuffer::Attach(buf) => match buf.data::<WaylandBufferData>() {
@@ -1580,6 +1605,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                             overlay_buffer_seq: state.overlay_buffer_seq,
                                             width: buf_data.width,
                                             height: buf_data.height,
+                                            buffer_scale: committed_buf_scale,
                                             bgra_pixels: shared,
                                             overlay_dmabuf: None,
                                             overlay_dmabuf_release: None,
@@ -1616,6 +1642,12 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                         "wl_shm buffer bounds or stride invalid",
                                     );
                                 }
+                                Err(ShmCopyError::OutOfMemory) => {
+                                    eprintln!(
+                                        "[WaylandCompositor] warning: host OOM copying overlay wl_shm ({}x{}); dropping frame gracefully",
+                                        buf_data.width, buf_data.height
+                                    );
+                                }
                             }
                             if let Some(prev) = state.last_committed_shm_buffer.replace(buf) {
                                 if prev.is_alive() {
@@ -1633,6 +1665,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                 overlay_buffer_seq: state.overlay_buffer_seq,
                                 width: dmabuf.width,
                                 height: dmabuf.height,
+                                buffer_scale: committed_buf_scale,
                                 bgra_pixels: Arc::new(Vec::new()),
                                 overlay_dmabuf: Some(dmabuf),
                                 overlay_dmabuf_release: Some(rel),
@@ -1678,6 +1711,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                             // 避免前景 DMA-BUF / SHM 纹理缓存失效与重复导入！
                             state.commit_seq += 1;
                             existing.commit_seq = state.commit_seq;
+                            existing.buffer_scale = committed_buf_scale;
                             existing.overlay_damage = buf_damage;
                             existing.underlay_seq = state.underlay_seq;
                             existing.underlay_width = state.underlay_width;
@@ -3277,5 +3311,137 @@ mod tests {
         drop(srv);
         assert!(!sock_path.exists(), "socket_path must be removed on Drop");
         assert!(!lock_path.exists(), "lock_path must be removed on Drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidpi_buffer_scale_propagates_to_committed_frame_logical_size() {
+        use harness_glass_protocol::client::{z_glass_shell_v1 as c_gshell, z_glass_surface_v1 as c_gsurf};
+        use std::os::unix::io::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer as c_buf, wl_compositor as c_comp, wl_registry as c_registry,
+            wl_shm as c_shm, wl_shm_pool as c_pool, wl_surface as c_surface,
+        };
+        use wayland_client::{Connection, Dispatch as CDispatch, QueueHandle};
+
+        #[derive(Default)]
+        struct HiDpiClient {
+            compositor: Option<c_comp::WlCompositor>,
+            shm: Option<c_shm::WlShm>,
+            glass_shell: Option<c_gshell::ZGlassShellV1>,
+        }
+        impl CDispatch<c_registry::WlRegistry, ()> for HiDpiClient {
+            fn event(
+                state: &mut Self,
+                reg: &c_registry::WlRegistry,
+                ev: c_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let c_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    if interface == "wl_compositor" && state.compositor.is_none() {
+                        state.compositor = Some(reg.bind(name, version.min(4), qh, ()));
+                    } else if interface == "wl_shm" && state.shm.is_none() {
+                        state.shm = Some(reg.bind(name, 1, qh, ()));
+                    } else if interface == "z_glass_shell_v1" && state.glass_shell.is_none() {
+                        state.glass_shell = Some(reg.bind(name, version.min(3), qh, ()));
+                    }
+                }
+            }
+        }
+        impl CDispatch<c_comp::WlCompositor, ()> for HiDpiClient {
+            fn event(_: &mut Self, _: &c_comp::WlCompositor, _: c_comp::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_surface::WlSurface, ()> for HiDpiClient {
+            fn event(_: &mut Self, _: &c_surface::WlSurface, _: c_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_shm::WlShm, ()> for HiDpiClient {
+            fn event(_: &mut Self, _: &c_shm::WlShm, _: c_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_pool::WlShmPool, ()> for HiDpiClient {
+            fn event(_: &mut Self, _: &c_pool::WlShmPool, _: c_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_buf::WlBuffer, ()> for HiDpiClient {
+            fn event(_: &mut Self, _: &c_buf::WlBuffer, _: c_buf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_gshell::ZGlassShellV1, ()> for HiDpiClient {
+            fn event(_: &mut Self, _: &c_gshell::ZGlassShellV1, _: c_gshell::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_gsurf::ZGlassSurfaceV1, ()> for HiDpiClient {
+            fn event(_: &mut Self, _: &c_gsurf::ZGlassSurfaceV1, _: c_gsurf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("lg-wl-hidpi-")
+            .tempdir()
+            .expect("tempdir");
+        let mut server = WaylandCompositorServer::start(dir.path(), "wayland-hidpi-0", 2372, 1624)
+            .expect("start server");
+        let stream = UnixStream::connect(&server.socket_path).expect("connect");
+        let conn = Connection::from_socket(stream).expect("conn");
+        let mut eq = conn.new_event_queue::<HiDpiClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = HiDpiClient::default();
+
+        conn.flush().unwrap();
+        for _ in 0..10 {
+            server.poll_once().unwrap();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = eq.dispatch_pending(&mut client);
+            if client.compositor.is_some()
+                && client.shm.is_some()
+                && client.glass_shell.is_some()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let surf = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let _gs = client
+            .glass_shell
+            .as_ref()
+            .unwrap()
+            .get_glass_surface(&surf, &qh, ());
+        // 模拟 2x HiDPI 物理像素缓冲区 640x400 + set_buffer_scale(2) -> 逻辑尺寸 320x200
+        let (pw, ph) = (640i32, 400i32);
+        let fd = make_memfd(&vec![0xCCu8; (pw * ph * 4) as usize]);
+        let pool = client
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(fd.as_fd(), pw * ph * 4, &qh, ());
+        let buf = pool.create_buffer(0, pw, ph, pw * 4, c_shm::Format::Argb8888, &qh, ());
+        surf.set_buffer_scale(2);
+        surf.attach(Some(&buf), 0, 0);
+        surf.commit();
+        conn.flush().unwrap();
+
+        for _ in 0..15 {
+            server.poll_once().unwrap();
+            if server.state.latest_frame.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let frame = server
+            .state
+            .latest_frame
+            .as_ref()
+            .expect("CommittedFrame must be recorded");
+        assert_eq!(frame.width, 640);
+        assert_eq!(frame.height, 400);
+        assert_eq!(frame.buffer_scale, 2);
+        assert_eq!(frame.logical_size(), (320, 200));
     }
 }

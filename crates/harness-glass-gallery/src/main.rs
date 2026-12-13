@@ -32,7 +32,7 @@ use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
     wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use crate::interactive::{StageUpdate, SweepControlRef};
 use crate::pages::{
@@ -277,6 +277,20 @@ impl DoubleSlotScheduler {
         self.next_hint = other;
         Some((chosen, force_full))
     }
+
+    /// 带源像素尺寸强校验的槽位申请入口：若 `src_w/src_h` 与双缓冲池不匹配则立即返回 `None`，
+    /// 绝不将槽位标记为 busy 或推进 `pending_damage` 状态机。
+    fn plan_acquire_for_size(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        damage: &[PhysicalRect],
+    ) -> Option<(usize, bool)> {
+        if self.width != src_w || self.height != src_h {
+            return None;
+        }
+        self.plan_acquire(damage)
+    }
 }
 
 /// 2-slot 双缓冲 `wl_shm` 缓冲池：
@@ -316,13 +330,16 @@ impl DoubleShmPool {
         self.scheduler.has_free_slot()
     }
 
-    /// 选取空闲槽位、应用（本槽历史欠账 + 当前帧脏区）并标记为占用，返回待 attach 的 `WlBuffer` 引用
+    /// 选取空闲槽位、应用（本槽历史欠账 + 当前帧脏区）并标记为占用，返回待 attach 的 `WlBuffer` 引用；
+    /// 入口严格校验 `pixmap` 与缓冲池尺寸一致，杜绝局部 OOM 失配时推进脏区并提交空白零页帧。
     fn acquire_and_upload(
         &mut self,
         pixmap: &Pixmap,
         damage: &[PhysicalRect],
     ) -> Option<&wl_buffer::WlBuffer> {
-        let (chosen, force_full) = self.scheduler.plan_acquire(damage)?;
+        let (chosen, force_full) =
+            self.scheduler
+                .plan_acquire_for_size(pixmap.width(), pixmap.height(), damage)?;
         let slot = &mut self.slots[chosen];
         upload_pixmap_regions_into_slice(
             &mut slot.mmap,
@@ -454,25 +471,35 @@ impl GalleryApp {
         }
     }
 
-    /// 原子应用 `wl_output` 物理分辨率与 HiDPI 缩放因子，推算逻辑视口尺寸（上下限严格钳制至 `MAX_CLIENT_DIM`）并触发响应流式重排
+    /// 计算当前逻辑视口与 `output_scale` 对应的原生物理像素缓冲尺寸（`wl_surface.set_buffer_scale` 严格整数倍）
+    fn buffer_size(&self) -> (u32, u32) {
+        let s = self.output_scale.clamp(1, 8);
+        let bw = self.width.saturating_mul(s).clamp(640, MAX_CLIENT_DIM);
+        let bh = self.height.saturating_mul(s).clamp(480, MAX_CLIENT_DIM);
+        (bw, bh)
+    }
+
+    /// 原子应用 `wl_output` 物理分辨率与 HiDPI 缩放因子，推算逻辑视口尺寸（保证 `logical * scale <= MAX_CLIENT_DIM`）并触发响应流式重排
     fn apply_output_geometry(&mut self) {
         let scale = self
             .pending_output_scale
             .take()
             .unwrap_or(self.output_scale)
             .clamp(1, 8);
+        let max_logical_w = (MAX_CLIENT_DIM / scale).max(640);
+        let max_logical_h = (MAX_CLIENT_DIM / scale).max(480);
         let (logical_w, logical_h) = if let Some((phys_w, phys_h)) = self.pending_output_mode.take()
         {
             (
-                (phys_w / scale).clamp(640, MAX_CLIENT_DIM),
-                (phys_h / scale).clamp(480, MAX_CLIENT_DIM),
+                (phys_w / scale).clamp(640, max_logical_w),
+                (phys_h / scale).clamp(480, max_logical_h),
             )
         } else if scale != self.output_scale {
             let old_phys_w = self.width.saturating_mul(self.output_scale);
             let old_phys_h = self.height.saturating_mul(self.output_scale);
             (
-                (old_phys_w / scale).clamp(640, MAX_CLIENT_DIM),
-                (old_phys_h / scale).clamp(480, MAX_CLIENT_DIM),
+                (old_phys_w / scale).clamp(640, max_logical_w),
+                (old_phys_h / scale).clamp(480, max_logical_h),
             )
         } else {
             return;
@@ -553,64 +580,65 @@ impl GalleryApp {
                 self.glass_surface = Some(gs.get_glass_surface(surf, qh, ()));
             }
         }
-        if let Some(shm) = &self.shm {
-            let need_u = self
-                .underlay_shm
-                .as_ref()
-                .map(|p| !p.matches_size(self.width, self.height))
-                .unwrap_or(true);
-            if need_u {
-                match DoubleShmPool::create(shm, self.width, self.height, qh) {
-                    Ok(pool) => self.underlay_shm = Some(pool),
-                    Err(err) => {
-                        eprintln!(
-                            "[harness-glass-gallery] warning: allocate underlay wl_shm ({}x{}) failed: {err}",
-                            self.width, self.height
-                        );
-                    }
-                }
-            }
-            let need_o = self
+        let Some(shm) = &self.shm else {
+            return;
+        };
+
+        // 按原生物理像素尺寸（logical * output_scale）原子对齐分配全部 4 份缓冲：
+        // 若任一份 OOM 失败，整体回滚保留上一套一致尺寸缓冲，绝不产生 DoubleShmPool/Pixmap 失配与空白帧！
+        let (buf_w, buf_h) = self.buffer_size();
+        let all_match = self
+            .underlay_shm
+            .as_ref()
+            .is_some_and(|p| p.matches_size(buf_w, buf_h))
+            && self
                 .overlay_shm
                 .as_ref()
-                .map(|p| !p.matches_size(self.width, self.height))
-                .unwrap_or(true);
-            if need_o {
-                match DoubleShmPool::create(shm, self.width, self.height, qh) {
-                    Ok(pool) => self.overlay_shm = Some(pool),
-                    Err(err) => {
-                        eprintln!(
-                            "[harness-glass-gallery] warning: allocate overlay wl_shm ({}x{}) failed: {err}",
-                            self.width, self.height
-                        );
-                    }
-                }
-            }
+                .is_some_and(|p| p.matches_size(buf_w, buf_h))
+            && self
+                .underlay_px
+                .as_ref()
+                .is_some_and(|p| p.width() == buf_w && p.height() == buf_h)
+            && self
+                .overlay_px
+                .as_ref()
+                .is_some_and(|p| p.width() == buf_w && p.height() == buf_h);
+        if all_match {
+            return;
         }
-        let need_px = self
-            .underlay_px
-            .as_ref()
-            .map(|p| p.width() != self.width || p.height() != self.height)
-            .unwrap_or(true);
-        if need_px {
-            match (
-                Pixmap::new(self.width, self.height),
-                Pixmap::new(self.width, self.height),
-            ) {
-                (Some(u_px), Some(o_px)) => {
-                    self.underlay_px = Some(u_px);
-                    self.overlay_px = Some(o_px);
-                    self.tracker.set_viewport(self.width, self.height);
-                    self.retained.invalidate();
-                }
-                _ => {
-                    eprintln!(
-                        "[harness-glass-gallery] warning: allocate Pixmap ({}x{}) failed; keeping previous buffer",
-                        self.width, self.height
-                    );
-                }
+
+        let (Some(u_px), Some(o_px)) = (Pixmap::new(buf_w, buf_h), Pixmap::new(buf_w, buf_h))
+        else {
+            eprintln!(
+                "[harness-glass-gallery] warning: allocate Pixmap ({buf_w}x{buf_h}) failed; keeping previous consistent buffers"
+            );
+            return;
+        };
+        let u_shm = match DoubleShmPool::create(shm, buf_w, buf_h, qh) {
+            Ok(pool) => pool,
+            Err(err) => {
+                eprintln!(
+                    "[harness-glass-gallery] warning: allocate underlay wl_shm ({buf_w}x{buf_h}) failed: {err}; keeping previous consistent buffers"
+                );
+                return;
             }
-        }
+        };
+        let o_shm = match DoubleShmPool::create(shm, buf_w, buf_h, qh) {
+            Ok(pool) => pool,
+            Err(err) => {
+                eprintln!(
+                    "[harness-glass-gallery] warning: allocate overlay wl_shm ({buf_w}x{buf_h}) failed: {err}; keeping previous consistent buffers"
+                );
+                return;
+            }
+        };
+
+        self.underlay_px = Some(u_px);
+        self.overlay_px = Some(o_px);
+        self.underlay_shm = Some(u_shm);
+        self.overlay_shm = Some(o_shm);
+        self.tracker.set_viewport(self.width, self.height);
+        self.retained.invalidate();
     }
 
     fn render_and_commit(&mut self, qh: &QueueHandle<Self>) {
@@ -634,18 +662,32 @@ impl GalleryApp {
             return;
         };
 
+        // 统一核验四份缓冲尺寸完全一致，杜绝局部降级提交失配空白帧
+        let (buf_w, buf_h) = (underlay_px.width(), underlay_px.height());
+        if overlay_px.width() != buf_w
+            || overlay_px.height() != buf_h
+            || !u_shm.matches_size(buf_w, buf_h)
+            || !o_shm.matches_size(buf_w, buf_h)
+        {
+            return;
+        }
+
         // 若任一表面的双缓冲槽位均被合成器占用，暂缓渲染等待 wl_buffer::Event::Release 到达（避免帧内读写竞争与丢失脏区）
         if !u_shm.has_free_slot() || !o_shm.has_free_slot() {
             self.needs_redraw = true;
             return;
         }
 
+        let buf_scale = (buf_w / self.width.max(1)).clamp(1, 8);
         let palette = self.palette;
         let pointer_pos = self.pointer_pos;
         let cfg = &self.cfg;
         let transient = &self.transient;
         let painter = &mut self.painter;
         let mut sweep = None;
+
+        // 激活当前帧 HiDPI 原生物理像素渲染作用域（文本/矢量/图标直接以 physical = logical * scale 光栅化，零拉伸模糊！）
+        let _scale_guard = painter.push_scale(buf_scale as f32);
 
         // 三层正式渲染管线：Static Layer（6 域精确失效）→ Dynamic Layer（Sweep/动画）→ Transient Layer（光标/提示/拖拽）
         let res = self.retained.render_three_layers(
@@ -698,9 +740,12 @@ impl GalleryApp {
         );
         let damage = &res.damage_rects;
 
-        // 1. 选取空闲 Underlay 槽位做局部 RGBA->BGRA 转换并向 Underlay 表面推送精确 damage_buffer（完全静止帧跳过上传）
+        // 1. 选取空闲 Underlay 槽位做局部 RGBA->BGRA 转换并向 Underlay 表面声明 buffer_scale + damage_buffer
         if !damage.is_empty() {
             if let Some(u_buf) = u_shm.acquire_and_upload(underlay_px, damage) {
+                if u_surf.version() >= 3 {
+                    u_surf.set_buffer_scale(buf_scale as i32);
+                }
                 u_surf.attach(Some(u_buf), 0, 0);
                 for d in damage {
                     u_surf.damage_buffer(d.x, d.y, d.width, d.height);
@@ -709,9 +754,12 @@ impl GalleryApp {
             }
         }
 
-        // 2. 通过 z_glass_surface_v1 v3 发射全部液态玻璃与色波参数，并向空闲 Overlay 槽位局部更新
+        // 2. 通过 z_glass_surface_v1 v3 发射全部液态玻璃与色波参数，并向空闲 Overlay 槽位声明 buffer_scale + 局部更新
         if let Some(gs) = &self.glass_surface {
             emit_glass_frame(gs, &self.panels_scratch, sweep.as_ref());
+        }
+        if o_surf.version() >= 3 {
+            o_surf.set_buffer_scale(buf_scale as i32);
         }
         if !damage.is_empty() {
             if let Some(o_buf) = o_shm.acquire_and_upload(overlay_px, damage) {
@@ -1834,12 +1882,65 @@ mod tests {
         assert_eq!(app.height, 480);
         assert_eq!(app.output_scale, 1);
 
-        // 正常 4K HiDPI 2x 输出正确映射为 1920x1080 逻辑尺寸
+        // 正常 4K HiDPI 2x 输出正确映射为 1920x1080 逻辑尺寸与 3840x2160 原生物理缓冲尺寸
         app.pending_output_mode = Some((3840, 2160));
         app.pending_output_scale = Some(2);
         app.apply_output_geometry();
         assert_eq!(app.width, 1920);
         assert_eq!(app.height, 1080);
         assert_eq!(app.output_scale, 2);
+        assert_eq!(app.buffer_size(), (3840, 2160));
+
+        // 真实 2372x1624 @ 2x HiDPI 屏幕：逻辑 1186x812 + 物理缓冲 2372x1624（1:1 零拉伸！）
+        app.pending_output_mode = Some((2372, 1624));
+        app.pending_output_scale = Some(2);
+        app.apply_output_geometry();
+        assert_eq!(app.width, 1186);
+        assert_eq!(app.height, 812);
+        assert_eq!(app.output_scale, 2);
+        assert_eq!(app.buffer_size(), (2372, 1624));
+
+        // 极端超大 2x 分辨率必须限制逻辑尺寸使得物理缓冲不超过 MAX_CLIENT_DIM (8192)
+        app.pending_output_mode = Some((100_000, 90_000));
+        app.pending_output_scale = Some(2);
+        app.apply_output_geometry();
+        assert_eq!(app.width, MAX_CLIENT_DIM / 2);
+        assert_eq!(app.height, MAX_CLIENT_DIM / 2);
+        assert_eq!(app.buffer_size(), (MAX_CLIENT_DIM, MAX_CLIENT_DIM));
+    }
+
+    #[test]
+    fn size_mismatch_upload_guard_never_consumes_slot_or_writes_blank_frame() {
+        // 验证 Medium #4 守卫逻辑：当 DoubleSlotScheduler / DoubleShmPool 尺寸与 Pixmap 不一致时，
+        // plan_acquire_for_size 立即拦截并返回 None，绝不将槽位标记为 busy，也不破坏 needs_full_sync
+        let busy0 = Arc::new(AtomicBool::new(false));
+        let busy1 = Arc::new(AtomicBool::new(false));
+        let mut sched = DoubleSlotScheduler::new(Arc::clone(&busy0), Arc::clone(&busy1), 64, 48);
+        let mismatched_px = Pixmap::new(32, 24).unwrap();
+        let rect = [PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 24,
+        }];
+        assert!(
+            sched
+                .plan_acquire_for_size(mismatched_px.width(), mismatched_px.height(), &rect)
+                .is_none(),
+            "mismatched pixmap size must be rejected before marking slot busy"
+        );
+        assert!(!busy0.load(Ordering::Acquire));
+        assert!(!busy1.load(Ordering::Acquire));
+        assert!(sched.slots[0].needs_full_sync);
+        assert!(sched.slots[1].needs_full_sync);
+
+        // 尺寸恢复一致后首次申请仍能正常获取槽位 0 并执行全量同步
+        let matched_px = Pixmap::new(64, 48).unwrap();
+        let (slot, force_full) = sched
+            .plan_acquire_for_size(matched_px.width(), matched_px.height(), &rect)
+            .expect("matched pixmap size must acquire slot 0");
+        assert_eq!(slot, 0);
+        assert!(force_full);
+        assert!(busy0.load(Ordering::Acquire));
     }
 }

@@ -114,14 +114,67 @@ pub struct TextCacheStats {
     pub width_cache_entries: usize,
 }
 
+use std::cell::Cell;
+
+thread_local! {
+    static ACTIVE_RENDER_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+
+/// 读取当前线程激活的 HiDPI 物理像素缩放系数（`1.0..=8.0`）
 #[inline]
-fn hash_text_lookup(text: &str, font_size_tenth: u16, bold: bool, max_w_px: u32) -> u64 {
+pub fn current_render_scale() -> f32 {
+    ACTIVE_RENDER_SCALE.with(|c| c.get())
+}
+
+/// RAII 作用域 HiDPI 渲染缩放守卫：离开作用域自动恢复原缩放系数，保证嵌套调用与并发测试零污染。
+pub struct RenderScaleGuard {
+    prev: f32,
+}
+
+impl Drop for RenderScaleGuard {
+    fn drop(&mut self) {
+        ACTIVE_RENDER_SCALE.with(|c| c.set(self.prev));
+    }
+}
+
+/// 在当前线程作用域内启用 HiDPI 原生物理像素渲染缩放（`1.0..=8.0`）。
+pub fn push_render_scale(scale: f32) -> RenderScaleGuard {
+    let clamped = if scale.is_finite() {
+        scale.clamp(1.0, 8.0)
+    } else {
+        1.0
+    };
+    let prev = ACTIVE_RENDER_SCALE.with(|c| c.replace(clamped));
+    RenderScaleGuard { prev }
+}
+
+#[inline]
+fn current_scale_transform() -> Transform {
+    let s = current_render_scale();
+    if (s - 1.0).abs() < 1e-4 {
+        Transform::identity()
+    } else {
+        Transform::from_scale(s, s)
+    }
+}
+
+#[inline]
+fn hash_text_lookup(
+    text: &str,
+    font_size_tenth: u16,
+    bold: bool,
+    optical_display: bool,
+    max_w_px: u32,
+) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in text.as_bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    h ^= (font_size_tenth as u64) | ((bold as u64) << 16) | ((max_w_px as u64) << 24);
+    h ^= (font_size_tenth as u64)
+        | ((bold as u64) << 16)
+        | ((optical_display as u64) << 17)
+        | ((max_w_px as u64) << 24);
     h = h.wrapping_mul(0x100000001b3);
     h
 }
@@ -137,6 +190,7 @@ struct TextCacheKey {
     text: String,
     font_size_tenth: u16,
     bold: bool,
+    optical_display: bool,
     max_w_px: u32,
 }
 
@@ -181,13 +235,15 @@ impl TextMaskLru {
         text: &str,
         font_size_tenth: u16,
         bold: bool,
+        optical_display: bool,
         max_w_px: u32,
     ) -> Option<&CachedTextMask> {
-        let h = hash_text_lookup(text, font_size_tenth, bold, max_w_px);
+        let h = hash_text_lookup(text, font_size_tenth, bold, optical_display, max_w_px);
         if let Some(bucket) = self.buckets.get_mut(&h) {
             for (k, v) in bucket.iter_mut() {
                 if k.font_size_tenth == font_size_tenth
                     && k.bold == bold
+                    && k.optical_display == optical_display
                     && k.max_w_px == max_w_px
                     && k.text == text
                 {
@@ -206,13 +262,15 @@ impl TextMaskLru {
         text: &str,
         font_size_tenth: u16,
         bold: bool,
+        optical_display: bool,
         max_w_px: u32,
     ) -> Option<&CachedTextMask> {
-        let h = hash_text_lookup(text, font_size_tenth, bold, max_w_px);
+        let h = hash_text_lookup(text, font_size_tenth, bold, optical_display, max_w_px);
         if let Some(bucket) = self.buckets.get(&h) {
             for (k, v) in bucket {
                 if k.font_size_tenth == font_size_tenth
                     && k.bold == bold
+                    && k.optical_display == optical_display
                     && k.max_w_px == max_w_px
                     && k.text == text
                 {
@@ -254,7 +312,13 @@ impl TextMaskLru {
                 self.order.push_back((old_h, old_key));
             }
         }
-        let h = hash_text_lookup(&key.text, key.font_size_tenth, key.bold, key.max_w_px);
+        let h = hash_text_lookup(
+            &key.text,
+            key.font_size_tenth,
+            key.bold,
+            key.optical_display,
+            key.max_w_px,
+        );
         let bucket = self.buckets.entry(h).or_default();
         if let Some((_, prev)) = bucket.iter_mut().find(|(k, _)| k == &key) {
             let removed = prev.alpha.len() + key.text.len() + 64;
@@ -277,6 +341,8 @@ pub struct KitPainter {
     text_family: Option<String>,
     display_family: Option<String>,
     system_fallback_loaded: bool,
+    prewarm_enabled: bool,
+    prewarmed_scale_q: u16,
     width_cache: HashMap<u64, WidthCacheBucket>,
     width_cache_count: usize,
     text_cache: TextMaskLru,
@@ -381,22 +447,53 @@ impl KitPainter {
             text_family,
             display_family,
             system_fallback_loaded,
+            prewarm_enabled: cfg.prewarm_glyphs,
+            prewarmed_scale_q: 0,
             width_cache: HashMap::with_capacity(256),
             width_cache_count: 0,
             text_cache: TextMaskLru::new(cfg.text_cache_mb),
         };
 
         if cfg.prewarm_glyphs {
-            painter.prewarm_common_glyphs();
+            painter.prewarm_common_glyphs_at_scale(1.0);
         }
         painter
     }
 
+    /// 返回当前生效的 HiDPI 渲染缩放系数（`1.0..=8.0`）
+    #[inline]
+    pub fn scale(&self) -> f32 {
+        current_render_scale()
+    }
+
+    /// 在当前帧作用域内激活 HiDPI 物理像素缩放（如 2.0× Retina）：
+    /// - 首次切换至新缩放系数时自动预热常用字号的高分辨率字形；
+    /// - 返回 RAII `RenderScaleGuard`，离开作用域自动恢复原缩放系数，不持有 `&mut self` 借用。
+    pub fn push_scale(&mut self, scale: f32) -> RenderScaleGuard {
+        let s = if scale.is_finite() {
+            scale.clamp(1.0, 8.0)
+        } else {
+            1.0
+        };
+        if self.prewarm_enabled {
+            let sq = (s * 100.0).round() as u16;
+            if sq != self.prewarmed_scale_q {
+                self.prewarm_common_glyphs_at_scale(s);
+            }
+        }
+        push_render_scale(s)
+    }
+
     /// 预热核心 UI 字号与高频字符进 `SwashCache`，避免首次交互时同步光栅化引起帧抖动
     pub fn prewarm_common_glyphs(&mut self) {
+        self.prewarm_common_glyphs_at_scale(current_render_scale());
+    }
+
+    fn prewarm_common_glyphs_at_scale(&mut self, scale: f32) {
         const SAMPLE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:/-·…→°⌘+%@!?()";
+        let s = scale.clamp(1.0, 8.0);
         let white = TextColor::rgba(255, 255, 255, 255);
-        for &(sz, bold) in &[
+        for &(logical_sz, bold) in &[
             (11.0f32, false),
             (12.0, false),
             (13.0, false),
@@ -405,13 +502,20 @@ impl KitPainter {
             (16.0, true),
             (28.0, true),
         ] {
-            let attrs = Self::make_attrs(&self.text_family, &self.display_family, sz, bold);
-            let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(sz, sz * 1.24));
-            buffer.set_size(&mut self.font_system, Some(2000.0), Some(sz * 2.0));
+            let phys_sz = logical_sz * s;
+            let attrs = Self::make_attrs_optical(
+                &self.text_family,
+                &self.display_family,
+                logical_sz >= 20.0,
+                bold,
+            );
+            let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(phys_sz, phys_sz * 1.24));
+            buffer.set_size(&mut self.font_system, Some(2000.0 * s), Some(phys_sz * 2.0));
             buffer.set_text(&mut self.font_system, SAMPLE, attrs, Shaping::Advanced);
             buffer.shape_until_scroll(&mut self.font_system, false);
             buffer.draw(&mut self.font_system, &mut self.swash_cache, white, |_, _, _, _, _| {});
         }
+        self.prewarmed_scale_q = (s * 100.0).round() as u16;
     }
 
     /// 按需懒加载系统回退字体（当 `SfProFast` 模式首次遇到 CJK 或扩展 Unicode 符号时触发一次）
@@ -447,14 +551,14 @@ impl KitPainter {
         self.display_family.as_deref()
     }
 
-    /// 按 Apple HIG 光学字号规则选择 `SF Pro Text`（`< 20pt`）或 `SF Pro Display`（`>= 20pt`）
-    fn make_attrs<'a>(
+    /// 按 Apple HIG 光学字号规则（始终基于**逻辑字号**而非 HiDPI 物理像素）选择 `SF Pro Text`（`< 20pt`）或 `SF Pro Display`（`>= 20pt`）
+    fn make_attrs_optical<'a>(
         text_family: &'a Option<String>,
         display_family: &'a Option<String>,
-        font_size: f32,
+        optical_display: bool,
         bold: bool,
     ) -> Attrs<'a> {
-        let family = if font_size >= 20.0 {
+        let family = if optical_display {
             display_family
                 .as_deref()
                 .map(Family::Name)
@@ -521,7 +625,7 @@ impl KitPainter {
             let mut paint = Paint::default();
             paint.set_color(color);
             paint.anti_alias = true;
-            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(&path, &paint, FillRule::Winding, current_scale_transform(), None);
         }
     }
 
@@ -540,7 +644,7 @@ impl KitPainter {
                 width,
                 ..Default::default()
             };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(&path, &paint, &stroke, current_scale_transform(), None);
         }
     }
 
@@ -551,7 +655,7 @@ impl KitPainter {
             paint.set_color(Color::TRANSPARENT);
             paint.blend_mode = BlendMode::Clear;
             paint.anti_alias = true;
-            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(&path, &paint, FillRule::Winding, current_scale_transform(), None);
         }
     }
 
@@ -577,7 +681,7 @@ impl KitPainter {
                     ..Default::default()
                 };
                 paint.anti_alias = true;
-                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&path, &paint, FillRule::Winding, current_scale_transform(), None);
             }
         }
     }
@@ -590,7 +694,7 @@ impl KitPainter {
             let mut paint = Paint::default();
             paint.set_color(color);
             paint.anti_alias = true;
-            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(&path, &paint, FillRule::Winding, current_scale_transform(), None);
         }
     }
 
@@ -613,7 +717,7 @@ impl KitPainter {
                 width,
                 ..Default::default()
             };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(&path, &paint, &stroke, current_scale_transform(), None);
         }
     }
 
@@ -639,7 +743,7 @@ impl KitPainter {
                 line_join: LineJoin::Round,
                 ..Default::default()
             };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(&path, &paint, &stroke, current_scale_transform(), None);
         }
     }
 
@@ -675,7 +779,7 @@ impl KitPainter {
                 line_cap: LineCap::Round,
                 ..Default::default()
             };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(&path, &paint, &stroke, current_scale_transform(), None);
         }
     }
 
@@ -701,7 +805,7 @@ impl KitPainter {
                     let mut paint = Paint::default();
                     paint.set_color(color);
                     paint.anti_alias = true;
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, current_scale_transform(), None);
                 }
             }
             IconKind::ArrowRight => {
@@ -1190,7 +1294,7 @@ impl KitPainter {
                     let mut paint = Paint::default();
                     paint.set_color(color);
                     paint.anti_alias = true;
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, current_scale_transform(), None);
                 }
             }
             IconKind::Locate => {
@@ -1217,7 +1321,7 @@ impl KitPainter {
                     let mut paint = Paint::default();
                     paint.set_color(color);
                     paint.anti_alias = true;
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, current_scale_transform(), None);
                 }
             }
             IconKind::Download => {
@@ -1285,7 +1389,8 @@ impl KitPainter {
             return 0.0;
         }
         let sz_q = (font_size * 10.0).round().clamp(1.0, u16::MAX as f32) as u16;
-        let h = hash_text_lookup(text, sz_q, bold, 0);
+        let optical_display = font_size >= 20.0;
+        let h = hash_text_lookup(text, sz_q, bold, optical_display, 0);
         if let Some(bucket) = self.width_cache.get(&h) {
             for ((k_txt, k_sz, k_bold), w) in bucket {
                 if *k_sz == sz_q && *k_bold == bold && k_txt == text {
@@ -1294,7 +1399,12 @@ impl KitPainter {
             }
         }
         self.ensure_fallback_for_text(text);
-        let attrs = Self::make_attrs(&self.text_family, &self.display_family, font_size, bold);
+        let attrs = Self::make_attrs_optical(
+            &self.text_family,
+            &self.display_family,
+            optical_display,
+            bold,
+        );
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, font_size * 1.25));
         buffer.set_size(&mut self.font_system, Some(4000.0), Some(font_size * 2.0));
         buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
@@ -1398,27 +1508,30 @@ impl KitPainter {
             self.draw_text_clipped(pixmap, text, x, y, font_size, bold, color, clip_rect);
             return;
         }
+        let s = current_render_scale();
         let pw = pixmap.width() as i32;
         let ph = pixmap.height() as i32;
-        let cx0 = clip_rect.x.floor() as i32;
-        let cy0 = clip_rect.y.floor() as i32;
-        let cx1 = (clip_rect.x + clip_rect.w).ceil() as i32;
-        let cy1 = (clip_rect.y + clip_rect.h).ceil() as i32;
+        let cx0 = (clip_rect.x * s).floor() as i32;
+        let cy0 = (clip_rect.y * s).floor() as i32;
+        let cx1 = ((clip_rect.x + clip_rect.w) * s).ceil() as i32;
+        let cy1 = ((clip_rect.y + clip_rect.h) * s).ceil() as i32;
 
-        let mut ix = x.floor() as i32;
-        let mut fx_u = ((x - x.floor()) * 256.0).round() as u32;
+        let px = x * s;
+        let py = y * s;
+        let mut ix = px.floor() as i32;
+        let mut fx_u = ((px - px.floor()) * 256.0).round() as u32;
         if fx_u >= 256 {
             ix += 1;
             fx_u = 0;
         }
-        let mut iy = y.floor() as i32;
-        let mut fy_u = ((y - y.floor()) * 256.0).round() as u32;
+        let mut iy = py.floor() as i32;
+        let mut fy_u = ((py - py.floor()) * 256.0).round() as u32;
         if fy_u >= 256 {
             iy += 1;
             fy_u = 0;
         }
 
-        let Some(cached) = self.ensure_cached_text_mask(text, font_size, bold, 4000.0) else {
+        let Some(cached) = self.ensure_cached_text_mask(text, font_size, bold, 4000.0, s) else {
             return;
         };
         if fx_u == 0 && fy_u == 0 {
@@ -1490,19 +1603,21 @@ impl KitPainter {
         if ca == 0 {
             return;
         }
+        let s = current_render_scale();
         let tw = self.measure_text_width(text, font_size, bold);
-        let ox = (center_x - tw * 0.5).round() as i32;
-        let line_cy = font_size * 0.59;
+        let ox = ((center_x - tw * 0.5) * s).round() as i32;
+        let phys_center_y = center_y * s;
+        let line_cy = (font_size * s) * 0.59;
         let sy = scale_y.clamp(0.35, 1.0);
 
         let pw = pixmap.width() as i32;
         let ph = pixmap.height() as i32;
-        let cx0 = clip_rect.x.floor() as i32;
-        let cy0 = clip_rect.y.floor() as i32;
-        let cx1 = (clip_rect.x + clip_rect.w).ceil() as i32;
-        let cy1 = (clip_rect.y + clip_rect.h).ceil() as i32;
+        let cx0 = (clip_rect.x * s).floor() as i32;
+        let cy0 = (clip_rect.y * s).floor() as i32;
+        let cx1 = ((clip_rect.x + clip_rect.w) * s).ceil() as i32;
+        let cy1 = ((clip_rect.y + clip_rect.h) * s).ceil() as i32;
 
-        let Some(cached) = self.ensure_cached_text_mask(text, font_size, bold, 4000.0) else {
+        let Some(cached) = self.ensure_cached_text_mask(text, font_size, bold, 4000.0, s) else {
             return;
         };
         Self::blit_alpha_mask_scaled_y(
@@ -1514,7 +1629,7 @@ impl KitPainter {
             cached.width as i32,
             cached.height as i32,
             &cached.alpha,
-            center_y,
+            phys_center_y,
             line_cy,
             sy,
             cr,
@@ -1531,38 +1646,52 @@ impl KitPainter {
     fn ensure_cached_text_mask(
         &mut self,
         text: &str,
-        font_size: f32,
+        logical_font_size: f32,
         bold: bool,
-        max_w: f32,
+        logical_max_w: f32,
+        scale: f32,
     ) -> Option<&CachedTextMask> {
-        let max_w_clamped = max_w.max(16.0);
-        let font_size_tenth = (font_size * 10.0).round().clamp(1.0, u16::MAX as f32) as u16;
+        let s = scale.clamp(1.0, 8.0);
+        let optical_display = logical_font_size >= 20.0;
+        let phys_font_size = logical_font_size * s;
+        let max_w_clamped = (logical_max_w * s).max(16.0);
+        let font_size_tenth = (phys_font_size * 10.0).round().clamp(1.0, u16::MAX as f32) as u16;
         let max_w_px = max_w_clamped.round() as u32;
 
         if self
             .text_cache
-            .get_borrowed(text, font_size_tenth, bold, max_w_px)
+            .get_borrowed(text, font_size_tenth, bold, optical_display, max_w_px)
             .is_some()
         {
-            return self
-                .text_cache
-                .get_borrowed_no_stats(text, font_size_tenth, bold, max_w_px);
+            return self.text_cache.get_borrowed_no_stats(
+                text,
+                font_size_tenth,
+                bold,
+                optical_display,
+                max_w_px,
+            );
         }
 
         let key = TextCacheKey {
             text: text.to_string(),
             font_size_tenth,
             bold,
+            optical_display,
             max_w_px,
         };
 
         self.ensure_fallback_for_text(text);
-        let attrs = Self::make_attrs(&self.text_family, &self.display_family, font_size, bold);
+        let attrs = Self::make_attrs_optical(
+            &self.text_family,
+            &self.display_family,
+            optical_display,
+            bold,
+        );
         let mut buffer = Buffer::new(
             &mut self.font_system,
-            Metrics::new(font_size, font_size * 1.24),
+            Metrics::new(phys_font_size, phys_font_size * 1.24),
         );
-        buffer.set_size(&mut self.font_system, Some(max_w_clamped), Some(600.0));
+        buffer.set_size(&mut self.font_system, Some(max_w_clamped), Some(600.0 * s));
         buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
@@ -1617,8 +1746,13 @@ impl KitPainter {
                 referenced: true,
             },
         );
-        self.text_cache
-            .get_borrowed_no_stats(text, font_size_tenth, bold, max_w_px)
+        self.text_cache.get_borrowed_no_stats(
+            text,
+            font_size_tenth,
+            bold,
+            optical_display,
+            max_w_px,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1645,24 +1779,25 @@ impl KitPainter {
             return;
         }
 
+        let s = current_render_scale();
         let pw = pixmap.width() as i32;
         let ph = pixmap.height() as i32;
         let (cx0, cy0, cx1, cy1) = match clip {
             Some(r) => (
-                r.x.floor() as i32,
-                r.y.floor() as i32,
-                (r.x + r.w).ceil() as i32,
-                (r.y + r.h).ceil() as i32,
+                (r.x * s).floor() as i32,
+                (r.y * s).floor() as i32,
+                ((r.x + r.w) * s).ceil() as i32,
+                ((r.y + r.h) * s).ceil() as i32,
             ),
             None => (0, 0, pw, ph),
         };
-        let ox = x.round() as i32;
-        let oy = y.round() as i32;
+        let ox = (x * s).round() as i32;
+        let oy = (y * s).round() as i32;
 
         // 对普通文本（非彩色 Emoji）走颜色无关 1B/px Alpha Coverage LRU 缓存：命中时零堆分配、完全跳过 HarfBuzz 排版与光栅化！
         let is_color_emoji = text.chars().any(|c| c as u32 >= 0x1F000);
         if !is_color_emoji {
-            if let Some(cached) = self.ensure_cached_text_mask(text, font_size, bold, max_w) {
+            if let Some(cached) = self.ensure_cached_text_mask(text, font_size, bold, max_w, s) {
                 Self::blit_alpha_mask(
                     pixmap.data_mut(),
                     pw,
@@ -1685,14 +1820,20 @@ impl KitPainter {
             return;
         }
 
-        // 彩色 Emoji 回退路径：直接保留每像素多色 RGB
+        // 彩色 Emoji 回退路径：按原生物理像素字号光栅化并保留每像素多色 RGB
         self.ensure_fallback_for_text(text);
-        let attrs = Self::make_attrs(&self.text_family, &self.display_family, font_size, bold);
+        let phys_font_size = font_size * s;
+        let attrs = Self::make_attrs_optical(
+            &self.text_family,
+            &self.display_family,
+            font_size >= 20.0,
+            bold,
+        );
         let mut buffer = Buffer::new(
             &mut self.font_system,
-            Metrics::new(font_size, font_size * 1.24),
+            Metrics::new(phys_font_size, phys_font_size * 1.24),
         );
-        buffer.set_size(&mut self.font_system, Some(max_w.max(16.0)), Some(600.0));
+        buffer.set_size(&mut self.font_system, Some((max_w * s).max(16.0)), Some(600.0 * s));
         buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
@@ -2058,7 +2199,7 @@ impl KitPainter {
     pub fn rounded_mask(width: u32, height: u32, rect: RectF, radius: f32) -> Option<Mask> {
         let mut mask = Mask::new(width, height)?;
         let path = Self::rounded_rect_path(rect, [radius; 4])?;
-        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        mask.fill_path(&path, FillRule::Winding, true, current_scale_transform());
         Some(mask)
     }
 }
@@ -2097,6 +2238,7 @@ mod tests {
             text: s.to_string(),
             font_size_tenth: 140,
             bold: false,
+            optical_display: false,
             max_w_px: 200,
         };
         let mut lru = TextMaskLru::new(1);
@@ -2106,19 +2248,98 @@ mod tests {
         lru.insert(mk_key("cold2"), make_dummy_mask(100));
         // 插入 new_1：一轮时钟扫描将 cold1/hot_a/cold2 均降为 referenced=false，并淘汰队首 cold1
         lru.insert(mk_key("new_1"), make_dummy_mask(100));
-        assert!(lru.get_borrowed_no_stats("cold1", 140, false, 200).is_none());
+        assert!(lru
+            .get_borrowed_no_stats("cold1", 140, false, false, 200)
+            .is_none());
         // 此时队列顺序为 [hot_a(ref=false), cold2(ref=false), new_1(ref=true)]：
         // 命中一次 hot_a -> Second-Chance LRU 将 hot_a.referenced 重置为 true；
         // 旧 FIFO 会在插入 new_2 时误淘汰队首 hot_a，而 Second-Chance LRU 必须保住 hot_a 并淘汰 cold2！
-        assert!(lru.get_borrowed("hot_a", 140, false, 200).is_some());
+        assert!(lru
+            .get_borrowed("hot_a", 140, false, false, 200)
+            .is_some());
         lru.insert(mk_key("new_2"), make_dummy_mask(100));
         assert!(
-            lru.get_borrowed_no_stats("hot_a", 140, false, 200).is_some(),
+            lru.get_borrowed_no_stats("hot_a", 140, false, false, 200)
+                .is_some(),
             "frequently accessed hot_a must survive eviction via Second-Chance LRU"
         );
         assert!(
-            lru.get_borrowed_no_stats("cold2", 140, false, 200).is_none(),
+            lru.get_borrowed_no_stats("cold2", 140, false, false, 200)
+                .is_none(),
             "unreferenced cold2 must be evicted before hot_a"
+        );
+    }
+
+    #[test]
+    fn hidpi_2x_scale_rasterizes_vectors_and_text_at_native_physical_resolution() {
+        let mut painter = KitPainter::with_config(KitPainterConfig {
+            prewarm_glyphs: false,
+            ..KitPainterConfig::default()
+        });
+        let w1 = painter.measure_text_width("Liquid Glass", 14.0, true);
+        let mut pm1 = Pixmap::new(200, 80).unwrap();
+        let mut pm2 = Pixmap::new(400, 160).unwrap();
+
+        KitPainter::fill_rounded_rect(
+            &mut pm1,
+            RectF::new(10.0, 10.0, 80.0, 30.0),
+            8.0,
+            Color::from_rgba8(20, 120, 240, 255),
+        );
+        painter.draw_text_left(
+            &mut pm1,
+            "Liquid Glass",
+            12.0,
+            48.0,
+            180.0,
+            14.0,
+            true,
+            Color::from_rgba8(15, 23, 42, 255),
+        );
+
+        {
+            let _guard = painter.push_scale(2.0);
+            assert!((painter.scale() - 2.0).abs() < 1e-4);
+            // 逻辑测宽必须与 HiDPI 缩放无关，保证布局和居中坐标不变
+            let w2 = painter.measure_text_width("Liquid Glass", 14.0, true);
+            assert!((w1 - w2).abs() < 1e-3);
+
+            KitPainter::fill_rounded_rect(
+                &mut pm2,
+                RectF::new(10.0, 10.0, 80.0, 30.0),
+                8.0,
+                Color::from_rgba8(20, 120, 240, 255),
+            );
+            painter.draw_text_left(
+                &mut pm2,
+                "Liquid Glass",
+                12.0,
+                48.0,
+                180.0,
+                14.0,
+                true,
+                Color::from_rgba8(15, 23, 42, 255),
+            );
+        }
+        // RAII 离开作用域必须自动恢复 1.0
+        assert!((painter.scale() - 1.0).abs() < 1e-4);
+
+        // 逻辑 (50, 25) 在 2x 物理缓冲应精确落在 (100, 50)
+        let px_in = pm2.pixel(100, 50).unwrap();
+        assert!(px_in.alpha() > 240 && px_in.blue() > 200);
+        // 2x 文本区域 (y = 96..140) 必须包含高密度原生物理像素字形（像素覆盖面积约为 1x 的 4 倍）
+        let text_ink_1x = (45..76)
+            .flat_map(|y| (10..190).map(move |x| (x, y)))
+            .filter(|&(x, y)| pm1.pixel(x, y).unwrap().alpha() > 32)
+            .count();
+        let text_ink_2x = (90..152)
+            .flat_map(|y| (20..380).map(move |x| (x, y)))
+            .filter(|&(x, y)| pm2.pixel(x, y).unwrap().alpha() > 32)
+            .count();
+        assert!(text_ink_1x > 50, "1x text must draw visible ink");
+        assert!(
+            text_ink_2x > text_ink_1x * 2,
+            "2x HiDPI text must rasterize natively at 2x physical density (1x={text_ink_1x}, 2x={text_ink_2x})"
         );
     }
 }

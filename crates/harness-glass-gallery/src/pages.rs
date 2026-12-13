@@ -412,7 +412,8 @@ pub fn render_gallery_page_static(frame: &mut GlassFrameBuilder, cfg: &GalleryCo
 
     // 若已向下滚动，先清空页眉带像素再绘制吸顶页眉，彻底阻断卡片文字穿透导航栏
     if scrolled {
-        let strip_h = (lay.header_h.ceil() as u32).min(frame.overlay.height());
+        let scale = frame.painter.scale().max(1.0);
+        let strip_h = ((lay.header_h * scale).ceil() as u32).min(frame.overlay.height());
         clear_top_strip(frame.underlay, strip_h);
         clear_top_strip(frame.overlay, strip_h);
     }
@@ -429,7 +430,8 @@ pub fn render_gallery_page_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryC
 
     // 滚动状态下保护吸顶页眉带像素：动态控件若半截滑入页眉带，渲染后立即恢复页眉带以维持精确裁剪与缓存一致性
     let saved_header = if scrolled {
-        let strip_h = (lay.header_h.ceil() as u32).min(frame.overlay.height()) as usize;
+        let scale = frame.painter.scale().max(1.0);
+        let strip_h = ((lay.header_h * scale).ceil() as u32).min(frame.overlay.height()) as usize;
         let bytes = strip_h * frame.overlay.width() as usize * 4;
         if bytes > 0 {
             Some((
@@ -472,8 +474,9 @@ pub fn render_gallery_page_transient(
 ) -> Vec<RectF> {
     let mut dirty = Vec::new();
     let light = frame.palette.is_light();
-    let vw = frame.overlay.width() as f32;
-    let vh = frame.overlay.height() as f32;
+    let inv_s = 1.0 / frame.painter.scale().max(1.0);
+    let vw = frame.overlay.width() as f32 * inv_s;
+    let vh = frame.overlay.height() as f32 * inv_s;
 
     // 1. 拖动预览胶囊（独立浮于动态层与静态层之上）
     if let Some((rect, label)) = &tr.drag_preview {
@@ -2105,5 +2108,149 @@ mod tests {
         assert_eq!(u_c.data(), u_f.data(), "Transient-only underlay mismatch");
         assert_eq!(o_c.data(), o_f.data(), "Transient-only overlay mismatch");
         assert!((sw_c.unwrap().progress - 0.96).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hidpi_2x_retained_cache_matches_full_render_bit_exact() {
+        // 真实 2372x1624 @ 2x HiDPI 物理像素缓冲 + 1186x812 逻辑布局：
+        // 验证三层缓存缩放脏矩形 + KitPainter::push_scale(2.0) 跨帧增量重绘与全量重绘 100% 位等价！
+        let (lw, lh) = (1186u32, 812u32);
+        let scale = 2u32;
+        let (pw, ph) = (lw * scale, lh * scale);
+
+        let mut painter = KitPainter::new();
+        let mut u_cached = Pixmap::new(pw, ph).unwrap();
+        let mut o_cached = Pixmap::new(pw, ph).unwrap();
+        let mut u_fresh = Pixmap::new(pw, ph).unwrap();
+        let mut o_fresh = Pixmap::new(pw, ph).unwrap();
+        let mut p_cached = Vec::with_capacity(64);
+        let mut p_fresh = Vec::with_capacity(64);
+        let mut retained = RetainedLayerCache::new(true);
+        let mut tracker = InvalidationTracker::new(lw, lh, scale as f32);
+        let palette = GlassPalette::light();
+
+        let mut cfg = GalleryConfig::default();
+        cfg.set_page(GalleryPage::Controls);
+        cfg.relayout(lw as f32, lh as f32);
+
+        for (step, t) in [0.35f32, 1.25f32].into_iter().enumerate() {
+            cfg.anim_t = t;
+            tracker.bump(InvalidationDomain::Dynamic);
+            tracker.bump(InvalidationDomain::Transient);
+            let tr = TransientOverlayState {
+                cursor_visible: true,
+                cursor_pos: (280.0 + step as f32 * 140.0, 210.0),
+                tooltip: Some("HiDPI 2x Tooltip".into()),
+                drag_preview: None,
+                transition_alpha: 1.0,
+            };
+
+            let mut sw_c = None;
+            let res = {
+                let _scale_guard = painter.push_scale(scale as f32);
+                retained.render_three_layers(
+                    &mut painter,
+                    tracker.static_stamp(),
+                    tracker.dynamic_version(),
+                    tracker.transient_version(),
+                    &mut u_cached,
+                    &mut o_cached,
+                    &mut p_cached,
+                    &mut sw_c,
+                    |painter, u, o, p| {
+                        let mut dummy = None;
+                        let mut f = GlassFrameBuilder {
+                            palette,
+                            painter,
+                            underlay: u,
+                            overlay: o,
+                            panels: p,
+                            sweep: &mut dummy,
+                            pointer_pos: tr.cursor_pos,
+                        };
+                        render_gallery_page_static(&mut f, &cfg);
+                    },
+                    |painter, u, o, p, sw| {
+                        let mut f = GlassFrameBuilder {
+                            palette,
+                            painter,
+                            underlay: u,
+                            overlay: o,
+                            panels: p,
+                            sweep: sw,
+                            pointer_pos: tr.cursor_pos,
+                        };
+                        render_gallery_page_dynamic(&mut f, &cfg)
+                    },
+                    |painter, u, o, p| {
+                        let mut dummy = None;
+                        let mut f = GlassFrameBuilder {
+                            palette,
+                            painter,
+                            underlay: u,
+                            overlay: o,
+                            panels: p,
+                            sweep: &mut dummy,
+                            pointer_pos: tr.cursor_pos,
+                        };
+                        render_gallery_page_transient(&mut f, &tr)
+                    },
+                )
+            };
+            if step == 1 {
+                assert!(
+                    res.static_hit,
+                    "second HiDPI 2x dynamic frame must hit static layer cache"
+                );
+                assert!(
+                    res.damage_area_pct < 60.0,
+                    "HiDPI 2x dynamic damage should stay localized, got {:.1}%",
+                    res.damage_area_pct
+                );
+            }
+
+            u_fresh.data_mut().fill(0);
+            o_fresh.data_mut().fill(0);
+            p_fresh.clear();
+            let mut sw_f = None;
+            {
+                let _scale_guard = painter.push_scale(scale as f32);
+                let mut f = GlassFrameBuilder {
+                    palette,
+                    painter: &mut painter,
+                    underlay: &mut u_fresh,
+                    overlay: &mut o_fresh,
+                    panels: &mut p_fresh,
+                    sweep: &mut sw_f,
+                    pointer_pos: tr.cursor_pos,
+                };
+                render_gallery_page_all_three(&mut f, &cfg, &tr);
+            }
+
+            assert_eq!(
+                u_cached.data(),
+                u_fresh.data(),
+                "HiDPI 2x underlay mismatch at step {step}"
+            );
+            assert_eq!(
+                o_cached.data(),
+                o_fresh.data(),
+                "HiDPI 2x overlay mismatch at step {step}"
+            );
+            assert_eq!(p_cached.len(), p_fresh.len());
+            // 确认文字清晰绘制在 2x 物理右半区（x > 1186），绝非只画在左上角 1/4 区域！
+            let right_half_ink = o_fresh
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(idx, px)| (idx % pw as usize) > lw as usize && px[3] > 200)
+                .count();
+            assert!(
+                right_half_ink > 5_000,
+                "HiDPI 2x overlay must populate full 2372px width (found {right_half_ink} opaque pixels past x=1186)"
+            );
+        }
     }
 }
