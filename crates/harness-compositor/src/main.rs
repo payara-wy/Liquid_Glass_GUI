@@ -449,8 +449,12 @@ fn main() {
                 } else {
                     Some(frame.bgra_pixels.as_slice())
                 };
+                let u_ext = (frame.underlay_width > 0 && frame.underlay_height > 0)
+                    .then_some((frame.underlay_width, frame.underlay_height));
                 let inner_ext = (frame.inner_width > 0 && frame.inner_height > 0)
                     .then_some((frame.inner_width, frame.inner_height));
+                let o_ext = (frame.width > 0 && frame.height > 0)
+                    .then_some((frame.width, frame.height));
                 let inner_in = InnerContentInput {
                     seq: frame.inner_seq,
                     bgra: frame.inner_bgra.as_deref().map(|v| v.as_slice()),
@@ -465,11 +469,13 @@ fn main() {
                         &frame.glass_instances,
                         frame.underlay_seq,
                         underlay_slice,
+                        u_ext,
                         frame.underlay_dmabuf.as_deref(),
                         &frame.underlay_damage,
                         inner_in,
                         frame.overlay_buffer_seq,
                         overlay_slice,
+                        o_ext,
                         frame.overlay_dmabuf.as_deref(),
                         &frame.overlay_damage,
                         c_ext,
@@ -487,11 +493,13 @@ fn main() {
                         &frame.glass_instances,
                         frame.underlay_seq,
                         underlay_slice,
+                        u_ext,
                         frame.underlay_dmabuf.as_deref(),
                         &frame.underlay_damage,
                         inner_in,
                         frame.overlay_buffer_seq,
                         overlay_slice,
+                        o_ext,
                         frame.overlay_dmabuf.as_deref(),
                         &frame.overlay_damage,
                         c_ext,
@@ -899,6 +907,7 @@ fn run_e2e_sweep_animation_verification(
             .expect("start sweep verify wayland server");
         let mut cfg = base_cfg.clone();
         cfg.retained_layer_cache = retained_on;
+        cfg.wave_effects_enabled = true;
         let extra = vec![
             "--page".into(),
             "sweep".into(),
@@ -960,8 +969,12 @@ fn run_e2e_sweep_animation_verification(
             let frame = wl.state.latest_frame.clone().unwrap();
             let underlay_slice = frame.underlay_bgra.as_deref().map(|v| v.as_slice());
             let overlay_slice = Some(frame.bgra_pixels.as_slice());
+            let u_ext = (frame.underlay_width > 0 && frame.underlay_height > 0)
+                .then_some((frame.underlay_width, frame.underlay_height));
             let inner_ext = (frame.inner_width > 0 && frame.inner_height > 0)
                 .then_some((frame.inner_width, frame.inner_height));
+            let o_ext = (frame.width > 0 && frame.height > 0)
+                .then_some((frame.width, frame.height));
             let inner_in = InnerContentInput {
                 seq: frame.inner_seq,
                 bgra: frame.inner_bgra.as_deref().map(|v| v.as_slice()),
@@ -982,12 +995,14 @@ fn run_e2e_sweep_animation_verification(
                         &frame.glass_instances,
                         frame.underlay_seq,
                         underlay_slice,
+                        u_ext,
                         frame.underlay_dmabuf.as_deref(),
                         &frame.underlay_damage,
                         inner_in,
-                        frame.commit_seq,
+                        frame.overlay_buffer_seq,
                         overlay_slice,
-                        None,
+                        o_ext,
+                        frame.overlay_dmabuf.as_deref(),
                         &frame.overlay_damage,
                         c_ext,
                         &frame.sweep,

@@ -1116,6 +1116,7 @@ impl ApplicationHandler for InteractiveApp {
                         KeyCode::Digit2 => 3,
                         KeyCode::Digit3 => 4,
                         KeyCode::Digit4 => 5,
+                        KeyCode::KeyW => 17,
                         KeyCode::KeyR => 19,
                         KeyCode::KeyT => 20,
                         KeyCode::Space => 57,

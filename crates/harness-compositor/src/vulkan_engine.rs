@@ -3314,17 +3314,35 @@ impl VulkanGlassEngine {
                 has_inner_layer = true;
                 inner_uv_scale = self.inner_content.uv_scale_for_slot(slot);
             }
+        } else {
+            if self.inner_content.slot_using_external[slot] {
+                self.glass_renderer
+                    .reset_inner_content_slot_to_backdrop(slot, &self.mip_pyramid);
+                self.inner_bound_view_raw[slot] = 0;
+                self.inner_content
+                    .update_slot_descriptor_view(slot, self.inner_content.surface_view);
+                self.inner_content.slot_dmabufs[slot] = None;
+                self.inner_content.slot_using_external[slot] = false;
+            }
+            if self.inner_content.cached_dmabuf.is_some() {
+                self.inner_content.cached_dmabuf = None;
+                self.inner_content.cached_dmabuf_seq = 0;
+            }
         }
 
         let (coord_w, coord_h) = coord_extent
             .filter(|&(w, h)| w > 0 && h > 0)
             .unwrap_or((self.width, self.height));
 
-        // 可选双内容 Theme Turn 旧帧快照捕获（SWEEP_FLAG_CAPTURE_PREV）或 Mode 5 全页 Gather 实时折射快照（仅在启用波浪时按需懒分配，默认关闭波浪 0 字节 VRAM）
-        let capture_for_gather =
-            sweep.active && sweep.base_origin_mode() == 5 && !sweep.wants_dissolve_prev();
+        // 合成器端强制门控波浪开关（self.resolved_cfg.wave_effects_enabled）且要求 sweep.active == true，
+        // 防止不可信 Wayland 客户端在 --wave-effects off 时绕过 0 字节 VRAM 契约或触发多余全屏重绘 DoS
+        let waves_on = self.resolved_cfg.wave_effects_enabled;
+        let capture_for_gather = waves_on
+            && sweep.active
+            && sweep.base_origin_mode() == 5
+            && !sweep.wants_dissolve_prev();
         let mut gather_scene_captured = false;
-        if sweep.wants_capture_prev() || capture_for_gather {
+        if waves_on && sweep.active && (sweep.wants_capture_prev() || capture_for_gather) {
             match self.ensure_prev_frame_snapshot() {
                 Ok(()) => {
                     if let Some(snap) = &self.prev_frame_snapshot {
@@ -3658,8 +3676,8 @@ impl VulkanGlassEngine {
                 .record_draw_slot(cmd, slot, self.width as f32, self.height as f32);
         }
 
-        // Pass 5: 可选全屏色波（7色+双缘+64/89动态微粒+双内容溶解）/ 页面引力 Gather + Ripple
-        if sweep.active && self.pyramid_initialized {
+        // Pass 5: 可选全屏色波（7色+双缘+64/89动态微粒+双内容溶解）/ 页面引力 Gather + Ripple（合成器端强制门控）
+        if waves_on && sweep.active && self.pyramid_initialized {
             let effective_sweep = if sweep.base_origin_mode() == 5 {
                 sweep.with_dissolve_prev(
                     gather_scene_captured || (sweep.wants_dissolve_prev() && self.prev_frame_valid),
@@ -4082,11 +4100,13 @@ impl VulkanGlassEngine {
             glass_instances,
             underlay_seq,
             underlay_bgra,
+            None,
             underlay_dmabuf,
             underlay_damage,
             InnerContentInput::default(),
             overlay_seq,
             overlay_bgra,
+            None,
             overlay_dmabuf,
             overlay_damage,
             None,
@@ -4099,7 +4119,8 @@ impl VulkanGlassEngine {
     }
 
     /// 完整「三层液态玻璃（Underlay + `uInnerContent` 玻璃夹层 + Overlay）」离屏渲染入口（可恢复 `Result`）：
-    /// 同时支持三路 `wl_shm` / `zwp_linux_dmabuf_v1` 零拷贝、HiDPI 逻辑坐标 `coord_extent` 与自定义光标追光参数。
+    /// 同时支持三路 `wl_shm` / `zwp_linux_dmabuf_v1` 零拷贝、真实缓冲尺寸 `underlay_extent`/`overlay_extent`、
+    /// HiDPI 逻辑坐标 `coord_extent` 与自定义光标追光参数。
     ///
     /// # Safety
     /// 调用者必须确保此时不存在并发访问同一 `VulkanGlassEngine` 内部 `cmd_buf`、`fence` 或回读缓冲的提交。
@@ -4109,11 +4130,13 @@ impl VulkanGlassEngine {
         glass_instances: &[GlassInstance],
         underlay_seq: u64,
         underlay_bgra: Option<&[u8]>,
+        underlay_extent: Option<(u32, u32)>,
         underlay_dmabuf: Option<&DmaBufBufferData>,
         underlay_damage: &[PhysicalRect],
         inner: InnerContentInput<'_>,
         overlay_seq: u64,
         mut overlay_bgra: Option<&[u8]>,
+        overlay_extent: Option<(u32, u32)>,
         overlay_dmabuf: Option<&DmaBufBufferData>,
         overlay_damage: &[PhysicalRect],
         coord_extent: Option<(u32, u32)>,
@@ -4163,13 +4186,13 @@ impl VulkanGlassEngine {
             glass_instances,
             underlay_seq,
             underlay_bgra,
-            None,
+            underlay_extent,
             underlay_dmabuf,
             underlay_damage,
             inner,
             overlay_seq,
             overlay_bgra,
-            None,
+            overlay_extent,
             overlay_damage,
             coord_extent,
             sweep,
@@ -4272,7 +4295,10 @@ impl VulkanGlassEngine {
             } else {
                 0
             },
-            wave_draw_calls: if sweep.active && self.pyramid_initialized {
+            wave_draw_calls: if self.resolved_cfg.wave_effects_enabled
+                && sweep.active
+                && self.pyramid_initialized
+            {
                 1
             } else {
                 0
@@ -4871,6 +4897,7 @@ mod tests {
                 &[],
                 false,
             );
+            engine.resolved_cfg.wave_effects_enabled = true;
             assert!(!engine.pyramid_initialized);
             let orig_u16_len = engine.mip_stage_u16_len;
 
@@ -5099,6 +5126,7 @@ mod tests {
         unsafe {
             let (w, h) = (320u32, 240u32);
             let mut engine = VulkanGlassEngine::new(w, h, Atmosphere::GalleryLight, &[], false);
+            engine.resolved_cfg.wave_effects_enabled = true;
             let no_sweep = SweepWaveParams::default();
 
             // 1. GlassMaterial::Bezel (Glisse 端缘厚玻璃 + 7-Tap 连续色散) 在双色高对比背景上渲染
@@ -5436,9 +5464,11 @@ mod tests {
                     1,
                     Some(&checker_bgra),
                     None,
+                    None,
                     &[],
                     inner_in,
                     0,
+                    None,
                     None,
                     None,
                     &[],
@@ -5471,9 +5501,11 @@ mod tests {
                     1,
                     Some(&checker_bgra),
                     None,
+                    None,
                     &[],
                     inner_in,
                     0,
+                    None,
                     None,
                     None,
                     &[],
@@ -5494,9 +5526,11 @@ mod tests {
                     1,
                     Some(&checker_bgra),
                     None,
+                    None,
                     &[],
                     inner_in,
                     0,
+                    None,
                     None,
                     None,
                     &[],
@@ -5550,9 +5584,11 @@ mod tests {
                     1,
                     Some(&checker_bgra),
                     None,
+                    None,
                     &[],
                     inner_in,
                     0,
+                    None,
                     None,
                     None,
                     &[],
@@ -5580,9 +5616,11 @@ mod tests {
                     1,
                     Some(&checker_bgra),
                     None,
+                    None,
                     &[],
                     inner_in,
                     0,
+                    None,
                     None,
                     None,
                     &[],
@@ -5600,9 +5638,11 @@ mod tests {
                     1,
                     Some(&checker_bgra),
                     None,
+                    None,
                     &[],
                     inner_in,
                     0,
+                    None,
                     None,
                     None,
                     &[],
@@ -5631,6 +5671,7 @@ mod tests {
             enable_pipeline_cache: false,
             frames_in_flight: Some(1),
             mip_scale: smithay_liquid_glass::MipScale::Full,
+            wave_effects_enabled: true,
             ..Default::default()
         };
 
@@ -5916,7 +5957,20 @@ mod tests {
         unsafe {
             let w = 320u32;
             let h = 200u32;
-            let mut engine = VulkanGlassEngine::new(w, h, Atmosphere::GalleryLight, &[], false);
+            let cfg = GlassRuntimeConfig {
+                enable_pipeline_cache: false,
+                frames_in_flight: Some(1),
+                wave_effects_enabled: true,
+                ..Default::default()
+            };
+            let mut engine = VulkanGlassEngine::new_with_config(
+                w,
+                h,
+                Atmosphere::GalleryLight,
+                &[],
+                false,
+                &cfg,
+            );
             assert!(
                 engine.prev_frame_snapshot.is_none(),
                 "prev_frame_snapshot must stay lazily unallocated (0 VRAM) when waves are inactive"
@@ -5939,10 +5993,13 @@ mod tests {
                 px[3] = 255;
             }
 
-            // Frame 1: 捕获旧浅色主题帧至 uPrevFrame
-            let capture_sweep = SweepWaveParams::default()
-                .with_capture_prev(true)
-                .with_light_surface(true);
+            // Frame 1: 捕获旧浅色主题帧至 uPrevFrame（必须 active=true 且 wave_effects_enabled=true）
+            let capture_sweep = SweepWaveParams {
+                active: true,
+                ..Default::default()
+            }
+            .with_capture_prev(true)
+            .with_light_surface(true);
             let mut cap_out = Vec::new();
             engine.render_offscreen_frame_full(
                 &[],
@@ -6039,6 +6096,304 @@ mod tests {
                 Some(&mut post_resize),
             );
             assert_eq!(post_resize.len(), (400 * 240 * 4) as usize);
+        }
+    }
+
+    #[test]
+    fn vulkan_wave_effects_disabled_blocks_pass5_and_capture_prev_vram_allocation() {
+        unsafe {
+            let (w, h) = (320u32, 200u32);
+            // 默认配置：wave_effects_enabled == false
+            let mut engine = VulkanGlassEngine::new(w, h, Atmosphere::GalleryDark, &[], false);
+            assert!(!engine.resolved_cfg.wave_effects_enabled);
+            assert!(engine.prev_frame_snapshot.is_none());
+
+            let no_sweep = SweepWaveParams::default();
+            let mut baseline_rgba = Vec::new();
+            let st_base = engine
+                .try_render_offscreen_frame_with_dmabufs(
+                    &[],
+                    1,
+                    None,
+                    None,
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &no_sweep,
+                    None,
+                    Some(&mut baseline_rgba),
+                )
+                .expect("baseline frame");
+            assert_eq!(st_base.wave_draw_calls, 0);
+            assert!(engine.prev_frame_snapshot.is_none());
+
+            // 1. 不可信客户端在 --wave-effects off 时提交 active=true 的色波 + capture_prev + particles：
+            //    必须被合成器端强制拦截（wave_draw_calls == 0、零 prev_frame_snapshot 显存分配、像素与无波浪帧完全一致）
+            let forced_wave = SweepWaveParams {
+                active: true,
+                origin_mode: 0,
+                origin_px: [160.0, 0.0],
+                progress: 0.45,
+                lean: 0.8,
+                ..Default::default()
+            }
+            .with_palette_id(1)
+            .with_particles(true)
+            .with_capture_prev(true);
+            let mut blocked_rgba = Vec::new();
+            let st_blocked = engine
+                .try_render_offscreen_frame_with_dmabufs(
+                    &[],
+                    1,
+                    None,
+                    None,
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &forced_wave,
+                    None,
+                    Some(&mut blocked_rgba),
+                )
+                .expect("blocked wave frame");
+            assert_eq!(
+                st_blocked.wave_draw_calls, 0,
+                "compositor must gate Pass 5 when wave_effects_enabled == false"
+            );
+            assert!(
+                engine.prev_frame_snapshot.is_none(),
+                "prev_frame_snapshot must stay unallocated (0 VRAM) when wave_effects_enabled == false"
+            );
+            assert!(!engine.prev_frame_valid);
+            assert_eq!(
+                baseline_rgba, blocked_rgba,
+                "Pass 5 must not alter pixels when wave_effects_enabled == false"
+            );
+
+            // 2. 即使 wave_effects_enabled == true，active == false 携带 SWEEP_FLAG_CAPTURE_PREV 也绝不得触发快照分配
+            engine.resolved_cfg.wave_effects_enabled = true;
+            let inactive_capture = SweepWaveParams::default().with_capture_prev(true);
+            assert!(!inactive_capture.active);
+            let st_inactive = engine
+                .try_render_offscreen_frame_with_dmabufs(
+                    &[],
+                    1,
+                    None,
+                    None,
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &inactive_capture,
+                    None,
+                    None,
+                )
+                .expect("inactive capture frame");
+            assert_eq!(st_inactive.wave_draw_calls, 0);
+            assert!(
+                engine.prev_frame_snapshot.is_none(),
+                "SWEEP_FLAG_CAPTURE_PREV with active=false must not allocate prev_frame_snapshot"
+            );
+            assert!(!engine.prev_frame_valid);
+        }
+    }
+
+    #[test]
+    fn vulkan_offscreen_with_inner_respects_mismatched_hidpi_overlay_and_underlay_extents() {
+        unsafe {
+            // 模拟奇数物理宽度 (321x201) 下 2x HiDPI 客户端提交 320x200 物理缓冲（差 1px 整除偏差）
+            let (eng_w, eng_h) = (321u32, 201u32);
+            let (buf_w, buf_h) = (320u32, 200u32);
+            let mut engine =
+                VulkanGlassEngine::new(eng_w, eng_h, Atmosphere::GalleryDark, &[], false);
+
+            // 纯蓝 Underlay (320x200 BGRA: B=220, G=40, R=20, A=255)
+            let mut underlay_bgra = vec![0u8; (buf_w * buf_h * 4) as usize];
+            for px in underlay_bgra.as_chunks_mut::<4>().0 {
+                px[0] = 220;
+                px[1] = 40;
+                px[2] = 20;
+                px[3] = 255;
+            }
+            // 纯绿不透明 Overlay (320x200 BGRA: B=10, G=235, R=15, A=255) 放在中心块，其余透明
+            let mut overlay_bgra = vec![0u8; (buf_w * buf_h * 4) as usize];
+            for y in 70..130 {
+                for x in 110..210 {
+                    let i = ((y * buf_w + x) * 4) as usize;
+                    overlay_bgra[i] = 10;
+                    overlay_bgra[i + 1] = 235;
+                    overlay_bgra[i + 2] = 15;
+                    overlay_bgra[i + 3] = 255;
+                }
+            }
+
+            let no_sweep = SweepWaveParams::default();
+            let mut out_rgba = Vec::new();
+            engine
+                .try_render_offscreen_frame_with_inner(
+                    &[],
+                    1,
+                    Some(&underlay_bgra),
+                    Some((buf_w, buf_h)),
+                    None,
+                    &[],
+                    InnerContentInput::default(),
+                    1,
+                    Some(&overlay_bgra),
+                    Some((buf_w, buf_h)),
+                    None,
+                    &[],
+                    Some((buf_w / 2, buf_h / 2)),
+                    &no_sweep,
+                    [80.0, 50.0],
+                    0.35,
+                    None,
+                    Some(&mut out_rgba),
+                )
+                .expect("offscreen render with 1px HiDPI extent difference must succeed");
+
+            let sample = |x: u32, y: u32| -> [u8; 4] {
+                let i = ((y * eng_w + x) * 4) as usize;
+                [out_rgba[i], out_rgba[i + 1], out_rgba[i + 2], out_rgba[i + 3]]
+            };
+            // 中心区域必须可见绿色 Overlay（若被静默跳过则会退化为蓝色 Underlay/暗底）
+            let center = sample(160, 100);
+            assert!(
+                center[1] > 200 && center[0] < 40 && center[2] < 40,
+                "Overlay with 1px HiDPI extent delta must upload & render instead of being skipped: got {center:?}"
+            );
+            // 角落区域必须可见蓝色 Underlay（RGBA -> B 在通道 2）
+            let corner = sample(16, 16);
+            assert!(
+                corner[2] > 180 && corner[0] < 60,
+                "Underlay with 1px HiDPI extent delta must upload & render: got {corner:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vulkan_inner_content_releases_external_dmabuf_when_inner_unmounted() {
+        unsafe {
+            let (w, h) = (160u32, 120u32);
+            let cfg = GlassRuntimeConfig {
+                enable_pipeline_cache: false,
+                frames_in_flight: Some(1),
+                dmabuf_mode: smithay_liquid_glass::DmaBufMode::ForceOn,
+                ..Default::default()
+            };
+            let mut engine = VulkanGlassEngine::new_with_config(
+                w,
+                h,
+                Atmosphere::GalleryDark,
+                &[],
+                false,
+                &cfg,
+            );
+            engine.resolved_cfg.use_dmabuf = true;
+
+            let mut inner_bgra = vec![0u8; (w * h * 4) as usize];
+            for px in inner_bgra.as_chunks_mut::<4>().0 {
+                px[0] = 30;
+                px[1] = 210;
+                px[2] = 240;
+                px[3] = 255;
+            }
+            let exported = match crate::dmabuf::export_bgra_to_dmabuf(
+                &engine.instance,
+                engine.phys_dev,
+                &engine.device,
+                w,
+                h,
+                &inner_bgra,
+            ) {
+                Ok(exp) => exp,
+                Err(err) => {
+                    eprintln!(
+                        "[test] skipping inner DMA-BUF release test on device without external memory fd: {err}"
+                    );
+                    return;
+                }
+            };
+            let dmabuf_data = exported.to_dmabuf_data().expect("clone exported fd");
+            let no_sweep = SweepWaveParams::default();
+
+            // 1. 绑定外部 DMA-BUF 夹层并渲染一帧
+            let inner_bound = InnerContentInput {
+                seq: 1,
+                bgra: None,
+                extent: Some((w, h)),
+                dmabuf: Some(&dmabuf_data),
+                damage: &[],
+            };
+            engine
+                .try_render_offscreen_frame_with_inner(
+                    &[],
+                    1,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    inner_bound,
+                    0,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    &no_sweep,
+                    [80.0, 60.0],
+                    0.0,
+                    None,
+                    None,
+                )
+                .expect("render with external inner DMA-BUF");
+            assert!(
+                engine.inner_content.slot_using_external[0],
+                "slot 0 must bind external inner DMA-BUF"
+            );
+            assert!(engine.inner_content.slot_dmabufs[0].is_some());
+            assert!(engine.inner_content.cached_dmabuf.is_some());
+
+            // 2. 卸载夹层（inner_requested == false）：必须立即解绑并释放外部 DMA-BUF 显存引用
+            engine
+                .try_render_offscreen_frame_with_inner(
+                    &[],
+                    1,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    InnerContentInput::default(),
+                    0,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    &no_sweep,
+                    [80.0, 60.0],
+                    0.0,
+                    None,
+                    None,
+                )
+                .expect("render after unmounting inner surface");
+            assert!(
+                !engine.inner_content.slot_using_external[0],
+                "slot_using_external must be cleared when inner_requested == false"
+            );
+            assert!(
+                engine.inner_content.slot_dmabufs[0].is_none(),
+                "slot_dmabufs[slot] must release external ImportedDmaBufImage when inner is unmounted"
+            );
+            assert!(
+                engine.inner_content.cached_dmabuf.is_none(),
+                "cached_dmabuf must also release external ref so VRAM drops immediately"
+            );
+            assert_eq!(engine.inner_content.cached_dmabuf_seq, 0);
         }
     }
 }

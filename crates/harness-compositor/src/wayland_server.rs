@@ -14,7 +14,7 @@ use smithay_liquid_glass::{
 use wayland_protocols::wp::linux_dmabuf::zv1::server::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
 };
-use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use wayland_server::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat,
     wl_shm, wl_shm_pool, wl_surface,
@@ -745,10 +745,47 @@ const SURFACE_ROLE_INNER_CONTENT: u8 = 2;
 /// - `SURFACE_ROLE_GLASS_OVERLAY`（经 `get_glass_surface` 绑定）：「玻璃 + 顶层未折射前景 UI 覆盖层」
 /// - `SURFACE_ROLE_INNER_CONTENT`（经 `set_inner_surface` 绑定）：「玻璃夹层内嵌图标层（不进入 13-Tap 模糊金字塔，在着色器中按深度系数 k 独立清晰折射并位于菲涅尔高光之下）」
 /// - `SURFACE_ROLE_UNDERLAY`（默认未绑定）：「底层可折射内容层（Underlay）」，先合入 Backdrop 再经 13-Tap Mip 金字塔被液态玻璃物理折射
+#[derive(Default)]
+struct CommittedInnerState {
+    seq: u64,
+    width: u32,
+    height: u32,
+    bgra: Option<Arc<Vec<u8>>>,
+    dmabuf: Option<Arc<DmaBufBufferData>>,
+    dmabuf_release: Option<Arc<DeferredWlBufferRelease>>,
+    damage: Vec<PhysicalRect>,
+    last_shm_buffer: Option<wl_buffer::WlBuffer>,
+}
+
+impl CommittedInnerState {
+    fn clear(&mut self, pool: &mut PixelBufferPool) {
+        self.seq = 0;
+        self.width = 0;
+        self.height = 0;
+        if let Some(old) = self.bgra.take() {
+            pool.recycle_arc(old);
+        }
+        self.dmabuf = None;
+        self.dmabuf_release = None;
+        self.damage.clear();
+        if let Some(prev) = self.last_shm_buffer.take() {
+            if prev.is_alive() {
+                prev.release();
+            }
+        }
+    }
+}
+
 pub struct SurfaceUserData {
     pub glass: Arc<GlassSurfaceState>,
     pub role: AtomicU8,
     pending: Mutex<PendingSurfaceState>,
+    /// 仅用于 `SURFACE_ROLE_GLASS_OVERLAY` 宿主表面：记录其经 `set_inner_surface` 绑定的专属夹层 `wl_surface`
+    bound_inner: Mutex<Option<wl_surface::WlSurface>>,
+    /// 仅用于 `SURFACE_ROLE_INNER_CONTENT` 夹层表面：以无环 `ObjectId` 记录归属宿主 `wl_surface`
+    inner_owner_host_id: Mutex<Option<ObjectId>>,
+    /// 仅用于 `SURFACE_ROLE_INNER_CONTENT` 夹层表面：隔离存放该表面自身提交的像素 / DMA-BUF 状态
+    committed_inner: Mutex<CommittedInnerState>,
 }
 
 /// 三态缓冲挂载意图：严格区分“本帧未调用 attach”、“显式 attach(None) 卸载表面”与“attach(Some(buf))”
@@ -788,6 +825,8 @@ impl Default for PendingSurfaceState {
 
 pub struct GlassSurfaceUserData {
     pub glass: Arc<GlassSurfaceState>,
+    pub host_surface: wl_surface::WlSurface,
+    pub role_valid: bool,
 }
 
 /// 已原子提交的一帧 Wayland Surface 数据（支持 `zwp_linux_dmabuf_v1` 零拷贝句柄与 `Arc<Vec<u8>>` 池化 `wl_shm` 零深拷贝传递）
@@ -882,7 +921,7 @@ pub struct CompositorState {
     pending_frame_callbacks: Vec<wl_callback::WlCallback>,
     last_committed_shm_buffer: Option<wl_buffer::WlBuffer>,
     last_underlay_shm_buffer: Option<wl_buffer::WlBuffer>,
-    last_inner_shm_buffer: Option<wl_buffer::WlBuffer>,
+    inner_seq_counter: u64,
     pixel_pool: PixelBufferPool,
     shm_quota: Arc<ShmQuota>,
     serial_counter: u32,
@@ -923,16 +962,21 @@ impl CompositorState {
             pending_frame_callbacks: Vec::new(),
             last_committed_shm_buffer: None,
             last_underlay_shm_buffer: None,
-            last_inner_shm_buffer: None,
+            inner_seq_counter: 0,
             pixel_pool: PixelBufferPool::new(6),
             shm_quota: Arc::new(ShmQuota::default()),
             serial_counter: 1,
         }
     }
 
-    /// 清空已绑定的玻璃夹层表面状态，并同步镜像至最新帧（用于 `set_inner_surface(None)` 或切换新表面）
+    fn next_inner_seq(&mut self) -> u64 {
+        self.inner_seq_counter += 1;
+        self.inner_seq_counter
+    }
+
+    /// 清空已绑定的玻璃夹层表面状态，并同步镜像至最新帧（用于 `set_inner_surface(None)`、切换新表面或销毁活动夹层）
     fn clear_inner_surface_state(&mut self) {
-        self.inner_seq += 1;
+        self.inner_seq = self.next_inner_seq();
         self.inner_width = 0;
         self.inner_height = 0;
         if let Some(old) = self.inner_bgra.take() {
@@ -941,11 +985,6 @@ impl CompositorState {
         self.inner_dmabuf = None;
         self.inner_dmabuf_release = None;
         self.inner_damage.clear();
-        if let Some(prev) = self.last_inner_shm_buffer.take() {
-            if prev.is_alive() {
-                prev.release();
-            }
-        }
         if let Some(existing) = self.latest_frame.as_mut() {
             existing.inner_seq = self.inner_seq;
             existing.inner_width = 0;
@@ -956,6 +995,116 @@ impl CompositorState {
             existing.inner_dmabuf = None;
             existing.inner_dmabuf_release = None;
             existing.inner_damage.clear();
+        }
+    }
+
+    /// 将指定夹层 `wl_surface` 私有提交状态镜像到当前活动合成器状态（及可选 `latest_frame`）
+    fn mirror_inner_surface_to_state(
+        &mut self,
+        inner_surf: &wl_surface::WlSurface,
+        mirror_latest_frame: bool,
+    ) {
+        let snap = inner_surf.data::<SurfaceUserData>().map(|ud| {
+            let guard = lock_or_recover(&ud.committed_inner);
+            (
+                guard.seq,
+                guard.width,
+                guard.height,
+                guard.bgra.clone(),
+                guard.dmabuf.clone(),
+                guard.dmabuf_release.clone(),
+                guard.damage.clone(),
+            )
+        });
+        if let Some((seq, width, height, bgra, dmabuf, dmabuf_release, damage)) = snap {
+            if seq > 0 && (bgra.is_some() || dmabuf.is_some()) {
+                self.inner_seq = seq;
+                self.inner_width = width;
+                self.inner_height = height;
+                if let Some(old) = self.inner_bgra.take() {
+                    self.pixel_pool.recycle_arc(old);
+                }
+                self.inner_bgra = bgra.clone();
+                self.inner_dmabuf = dmabuf.clone();
+                self.inner_dmabuf_release = dmabuf_release.clone();
+                self.inner_damage = damage.clone();
+                if mirror_latest_frame {
+                    if let Some(existing) = self.latest_frame.as_mut() {
+                        existing.inner_seq = seq;
+                        existing.inner_width = width;
+                        existing.inner_height = height;
+                        if let Some(old) = existing.inner_bgra.take() {
+                            self.pixel_pool.recycle_arc(old);
+                        }
+                        existing.inner_bgra = bgra;
+                        existing.inner_dmabuf = dmabuf;
+                        existing.inner_dmabuf_release = dmabuf_release;
+                        existing.inner_damage = damage;
+                    }
+                }
+                return;
+            }
+        }
+        self.clear_inner_surface_state();
+    }
+
+    /// 将活动夹层状态与当前活动宿主玻璃表面 (`active_surface`) 绑定的夹层对齐，杜绝跨客户端串扰
+    fn sync_active_inner_from_host(
+        &mut self,
+        host_surface: &wl_surface::WlSurface,
+        mirror_latest_frame: bool,
+    ) {
+        let bound = host_surface
+            .data::<SurfaceUserData>()
+            .and_then(|ud| lock_or_recover(&ud.bound_inner).clone());
+        if let Some(inner_surf) = bound.filter(|s| s.is_alive()) {
+            self.active_inner_surface = Some(inner_surf.clone());
+            self.mirror_inner_surface_to_state(&inner_surf, mirror_latest_frame);
+        } else if self.active_inner_surface.is_some()
+            || self.inner_bgra.is_some()
+            || self.inner_dmabuf.is_some()
+        {
+            self.active_inner_surface = None;
+            self.clear_inner_surface_state();
+        }
+    }
+
+    /// `wl_surface` 显式 `destroy` 或客户端断连 `destroyed` 时的幂等清理：
+    /// 释放私有夹层 SHM/像素缓冲、解除父子绑定，并清理失效的 `active_inner_surface` / `active_surface` 残留。
+    fn cleanup_destroyed_surface(&mut self, surface: &wl_surface::WlSurface, data: &SurfaceUserData) {
+        let surf_id = surface.id();
+        if let Some(child) = lock_or_recover(&data.bound_inner).take() {
+            if let Some(child_ud) = child.data::<SurfaceUserData>() {
+                let mut owner = lock_or_recover(&child_ud.inner_owner_host_id);
+                if owner.as_ref() == Some(&surf_id) {
+                    *owner = None;
+                }
+            }
+        }
+        *lock_or_recover(&data.inner_owner_host_id) = None;
+        lock_or_recover(&data.committed_inner).clear(&mut self.pixel_pool);
+
+        if self
+            .active_inner_surface
+            .as_ref()
+            .is_some_and(|s| s.id() == surf_id)
+        {
+            self.active_inner_surface = None;
+            self.clear_inner_surface_state();
+        }
+        if self
+            .active_surface
+            .as_ref()
+            .is_some_and(|s| s.id() == surf_id)
+        {
+            self.active_surface = None;
+            if self.active_inner_surface.is_some()
+                || self.inner_bgra.is_some()
+                || self.inner_dmabuf.is_some()
+            {
+                self.active_inner_surface = None;
+                self.clear_inner_surface_state();
+            }
         }
     }
 
@@ -1042,6 +1191,7 @@ impl CompositorState {
             for (_, entered) in &mut self.keyboards {
                 *entered = false;
             }
+            self.sync_active_inner_from_host(surface, false);
         }
     }
 
@@ -1190,6 +1340,9 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for CompositorState {
                         glass: Arc::new(GlassSurfaceState::default()),
                         role: AtomicU8::new(SURFACE_ROLE_UNDERLAY),
                         pending: Mutex::new(PendingSurfaceState::default()),
+                        bound_inner: Mutex::new(None),
+                        inner_owner_host_id: Mutex::new(None),
+                        committed_inner: Mutex::new(CommittedInnerState::default()),
                     },
                 );
             }
@@ -1498,6 +1651,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                 let role = data.role.load(Ordering::Acquire);
                 if role == SURFACE_ROLE_INNER_CONTENT {
                     // 通过 z_glass_surface_v1.set_inner_surface 绑定的「玻璃夹层清晰内嵌图标层（uInnerContent）」
+                    let has_owner = lock_or_recover(&data.inner_owner_host_id).is_some();
                     let is_active = state
                         .active_inner_surface
                         .as_ref()
@@ -1505,11 +1659,12 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                     match next_buf {
                         PendingBuffer::Attach(buf) => match buf.data::<WaylandBufferData>() {
                             Some(WaylandBufferData::Shm(buf_data)) => {
-                                if is_active {
+                                if has_owner {
                                     let hint = (buf_data.width as usize)
                                         .saturating_mul(buf_data.height as usize)
                                         .saturating_mul(4);
                                     let scratch = state.pixel_pool.take(hint);
+                                    let mut updated = false;
                                     match buf_data.pool.copy_pixels_into(
                                         buf_data.offset,
                                         buf_data.stride,
@@ -1524,30 +1679,19 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                                 }
                                             }
                                             let shared = Arc::new(pixels);
-                                            state.inner_seq += 1;
-                                            state.inner_width = buf_data.width;
-                                            state.inner_height = buf_data.height;
-                                            state.inner_dmabuf = None;
-                                            state.inner_dmabuf_release = None;
-                                            if let Some(old) =
-                                                state.inner_bgra.replace(Arc::clone(&shared))
-                                            {
+                                            let seq = state.next_inner_seq();
+                                            let mut committed =
+                                                lock_or_recover(&data.committed_inner);
+                                            committed.seq = seq;
+                                            committed.width = buf_data.width;
+                                            committed.height = buf_data.height;
+                                            committed.dmabuf = None;
+                                            committed.dmabuf_release = None;
+                                            if let Some(old) = committed.bgra.replace(shared) {
                                                 state.pixel_pool.recycle_arc(old);
                                             }
-                                            state.inner_damage = buf_damage.clone();
-                                            if let Some(existing) = state.latest_frame.as_mut() {
-                                                existing.inner_seq = state.inner_seq;
-                                                existing.inner_width = state.inner_width;
-                                                existing.inner_height = state.inner_height;
-                                                existing.inner_dmabuf = None;
-                                                existing.inner_dmabuf_release = None;
-                                                if let Some(old) =
-                                                    existing.inner_bgra.replace(shared)
-                                                {
-                                                    state.pixel_pool.recycle_arc(old);
-                                                }
-                                                existing.inner_damage = buf_damage;
-                                            }
+                                            committed.damage = buf_damage;
+                                            updated = true;
                                         }
                                         Err(ShmCopyError::TruncatedSigbus) => {
                                             buf_data.pool.post_shm_error(
@@ -1568,32 +1712,46 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                             );
                                         }
                                     }
-                                    if let Some(prev) = state.last_inner_shm_buffer.replace(buf) {
-                                        if prev.is_alive() {
-                                            prev.release();
+                                    {
+                                        let mut committed = lock_or_recover(&data.committed_inner);
+                                        if let Some(prev) = committed.last_shm_buffer.replace(buf) {
+                                            if prev.is_alive() {
+                                                prev.release();
+                                            }
                                         }
+                                    }
+                                    if updated && is_active {
+                                        state.mirror_inner_surface_to_state(resource, true);
                                     }
                                 } else if buf.is_alive() {
                                     buf.release();
                                 }
                             }
                             Some(WaylandBufferData::DmaBuf(dmabuf)) => {
-                                if is_active {
+                                if has_owner {
                                     let dmabuf = Arc::clone(dmabuf);
                                     let rel = Arc::new(DeferredWlBufferRelease::new(buf));
-                                    state.inner_seq += 1;
-                                    state.inner_width = dmabuf.width;
-                                    state.inner_height = dmabuf.height;
-                                    state.inner_dmabuf = Some(Arc::clone(&dmabuf));
-                                    state.inner_dmabuf_release = Some(Arc::clone(&rel));
-                                    state.inner_damage = buf_damage.clone();
-                                    if let Some(existing) = state.latest_frame.as_mut() {
-                                        existing.inner_seq = state.inner_seq;
-                                        existing.inner_width = state.inner_width;
-                                        existing.inner_height = state.inner_height;
-                                        existing.inner_dmabuf = Some(dmabuf);
-                                        existing.inner_dmabuf_release = Some(rel);
-                                        existing.inner_damage = buf_damage;
+                                    let seq = state.next_inner_seq();
+                                    {
+                                        let mut committed = lock_or_recover(&data.committed_inner);
+                                        committed.seq = seq;
+                                        committed.width = dmabuf.width;
+                                        committed.height = dmabuf.height;
+                                        // 切换至 DMA-BUF 时同步回收旧 SHM 像素并释放上一份 SHM wl_buffer（避免槽位泄露与回退渲染陈旧像素）
+                                        if let Some(old) = committed.bgra.take() {
+                                            state.pixel_pool.recycle_arc(old);
+                                        }
+                                        if let Some(prev) = committed.last_shm_buffer.take() {
+                                            if prev.is_alive() {
+                                                prev.release();
+                                            }
+                                        }
+                                        committed.dmabuf = Some(dmabuf);
+                                        committed.dmabuf_release = Some(rel);
+                                        committed.damage = buf_damage;
+                                    }
+                                    if is_active {
+                                        state.mirror_inner_surface_to_state(resource, true);
                                     }
                                 } else if buf.is_alive() {
                                     buf.release();
@@ -1602,6 +1760,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                             Some(WaylandBufferData::Invalid) | None => {}
                         },
                         PendingBuffer::Detach => {
+                            lock_or_recover(&data.committed_inner).clear(&mut state.pixel_pool);
                             if is_active {
                                 state.clear_inner_surface_state();
                             }
@@ -1685,12 +1844,21 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                 }
                             }
                             Some(WaylandBufferData::DmaBuf(dmabuf)) => {
-                                // 零拷贝 DMA-BUF 不在 commit 时立即 release，交由 RAII 令牌在 GPU Fence 完成后释放
+                                // 零拷贝 DMA-BUF 不在 commit 时立即 release，交由 RAII 令牌在 GPU Fence 完成后释放；
+                                // 但必须同步回收旧 SHM 像素并释放上一份 SHM wl_buffer（避免槽位泄露与回退渲染陈旧像素）
                                 let dmabuf = Arc::clone(dmabuf);
                                 let rel = Arc::new(DeferredWlBufferRelease::new(buf));
                                 state.underlay_seq += 1;
                                 state.underlay_width = dmabuf.width;
                                 state.underlay_height = dmabuf.height;
+                                if let Some(old) = state.underlay_bgra.take() {
+                                    state.pixel_pool.recycle_arc(old);
+                                }
+                                if let Some(prev) = state.last_underlay_shm_buffer.take() {
+                                    if prev.is_alive() {
+                                        prev.release();
+                                    }
+                                }
                                 state.underlay_dmabuf = Some(Arc::clone(&dmabuf));
                                 state.underlay_dmabuf_release = Some(Arc::clone(&rel));
                                 state.underlay_damage = buf_damage.clone();
@@ -1698,6 +1866,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                     existing.underlay_seq = state.underlay_seq;
                                     existing.underlay_width = state.underlay_width;
                                     existing.underlay_height = state.underlay_height;
+                                    if let Some(old) = existing.underlay_bgra.take() {
+                                        state.pixel_pool.recycle_arc(old);
+                                    }
                                     existing.underlay_dmabuf = Some(dmabuf);
                                     existing.underlay_dmabuf_release = Some(rel);
                                     existing.underlay_damage = buf_damage;
@@ -1854,6 +2025,11 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                             let rel = Arc::new(DeferredWlBufferRelease::new(buf));
                             state.commit_seq += 1;
                             state.overlay_buffer_seq += 1;
+                            if let Some(prev) = state.last_committed_shm_buffer.take() {
+                                if prev.is_alive() {
+                                    prev.release();
+                                }
+                            }
                             if let Some(prev_frame) = state.latest_frame.replace(CommittedFrame {
                                 commit_seq: state.commit_seq,
                                 overlay_buffer_seq: state.overlay_buffer_seq,
@@ -1941,8 +2117,20 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                     }
                 }
             }
+            wl_surface::Request::Destroy => {
+                state.cleanup_destroyed_surface(resource, data);
+            }
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &wl_surface::WlSurface,
+        data: &SurfaceUserData,
+    ) {
+        state.cleanup_destroyed_surface(resource, data);
     }
 }
 
@@ -2501,7 +2689,14 @@ impl Dispatch<z_glass_shell_v1::ZGlassShellV1, ()> for CompositorState {
                 }
                 None => (Arc::new(GlassSurfaceState::default()), false),
             };
-            data_init.init(id, GlassSurfaceUserData { glass });
+            data_init.init(
+                id,
+                GlassSurfaceUserData {
+                    glass,
+                    host_surface: surface,
+                    role_valid: !conflict,
+                },
+            );
             if conflict {
                 resource.post_error(
                     0u32,
@@ -2515,13 +2710,16 @@ impl Dispatch<z_glass_shell_v1::ZGlassShellV1, ()> for CompositorState {
 impl Dispatch<z_glass_surface_v1::ZGlassSurfaceV1, GlassSurfaceUserData> for CompositorState {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         resource: &z_glass_surface_v1::ZGlassSurfaceV1,
         request: z_glass_surface_v1::Request,
         data: &GlassSurfaceUserData,
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        if !data.role_valid {
+            return;
+        }
         match request {
             z_glass_surface_v1::Request::ClearPanels => {
                 data.glass.clear_pending();
@@ -2691,41 +2889,93 @@ impl Dispatch<z_glass_surface_v1::ZGlassSurfaceV1, GlassSurfaceUserData> for Com
                     ],
                 });
             }
-            z_glass_surface_v1::Request::SetInnerSurface { surface } => match surface {
-                Some(surf) => {
-                    let role_conflict = match surf.data::<SurfaceUserData>() {
-                        Some(ud) => match ud.role.compare_exchange(
-                            SURFACE_ROLE_UNDERLAY,
-                            SURFACE_ROLE_INNER_CONTENT,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) | Err(SURFACE_ROLE_INNER_CONTENT) => false,
-                            Err(_) => true,
-                        },
-                        None => false,
-                    };
-                    if role_conflict {
-                        resource.post_error(
-                            0u32,
-                            "wl_surface already has z_glass_surface_v1 overlay role; cannot also be inner content",
-                        );
-                    } else {
-                        let same = state
-                            .active_inner_surface
-                            .as_ref()
-                            .is_some_and(|prev| prev == &surf);
-                        if !same {
+            z_glass_surface_v1::Request::SetInnerSurface { surface } => {
+                let host_id = data.host_surface.id();
+                let is_active_host = state
+                    .active_surface
+                    .as_ref()
+                    .is_some_and(|s| s == &data.host_surface);
+                match surface {
+                    Some(surf) => {
+                        if surf.client().is_none_or(|c| c.id() != client.id()) {
+                            resource.post_error(
+                                0u32,
+                                "inner wl_surface does not belong to calling client",
+                            );
+                            return;
+                        }
+                        let mut role_error: Option<&'static str> = None;
+                        if let Some(ud) = surf.data::<SurfaceUserData>() {
+                            match ud.role.compare_exchange(
+                                SURFACE_ROLE_UNDERLAY,
+                                SURFACE_ROLE_INNER_CONTENT,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) | Err(SURFACE_ROLE_INNER_CONTENT) => {
+                                    let mut owner = lock_or_recover(&ud.inner_owner_host_id);
+                                    if owner.as_ref().is_some_and(|id| id != &host_id) {
+                                        role_error = Some(
+                                            "wl_surface is already bound as inner_surface of another z_glass_surface_v1",
+                                        );
+                                    } else {
+                                        *owner = Some(host_id.clone());
+                                    }
+                                }
+                                Err(_) => {
+                                    role_error = Some(
+                                        "wl_surface already has z_glass_surface_v1 overlay role; cannot also be inner content",
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(msg) = role_error {
+                            resource.post_error(0u32, msg);
+                            return;
+                        }
+
+                        // 记录在宿主表面私有的 bound_inner 中；若替换了先前绑定的旧夹层则解绑并回收旧缓冲
+                        let old_bound = data
+                            .host_surface
+                            .data::<SurfaceUserData>()
+                            .and_then(|hud| lock_or_recover(&hud.bound_inner).replace(surf.clone()));
+                        if let Some(prev) = old_bound.filter(|p| p != &surf) {
+                            if let Some(pud) = prev.data::<SurfaceUserData>() {
+                                let mut owner = lock_or_recover(&pud.inner_owner_host_id);
+                                if owner.as_ref() == Some(&host_id) {
+                                    *owner = None;
+                                }
+                                drop(owner);
+                                lock_or_recover(&pud.committed_inner).clear(&mut state.pixel_pool);
+                            }
+                        }
+                        // 仅当宿主表面为当前活动表面时才更新全局活动夹层状态，杜绝非活动/跨客户端劫持
+                        if is_active_host {
+                            state.sync_active_inner_from_host(&data.host_surface, true);
+                        }
+                    }
+                    None => {
+                        let old_bound = data
+                            .host_surface
+                            .data::<SurfaceUserData>()
+                            .and_then(|hud| lock_or_recover(&hud.bound_inner).take());
+                        if let Some(prev) = old_bound {
+                            if let Some(pud) = prev.data::<SurfaceUserData>() {
+                                let mut owner = lock_or_recover(&pud.inner_owner_host_id);
+                                if owner.as_ref() == Some(&host_id) {
+                                    *owner = None;
+                                }
+                                drop(owner);
+                                lock_or_recover(&pud.committed_inner).clear(&mut state.pixel_pool);
+                            }
+                        }
+                        if is_active_host {
+                            state.active_inner_surface = None;
                             state.clear_inner_surface_state();
-                            state.active_inner_surface = Some(surf);
                         }
                     }
                 }
-                None => {
-                    state.active_inner_surface = None;
-                    state.clear_inner_surface_state();
-                }
-            },
+            }
             z_glass_surface_v1::Request::SetLastInnerDepth { depth } => {
                 data.glass.set_last_pending_inner_depth(depth as f32);
             }
@@ -3888,6 +4138,597 @@ mod tests {
         assert!(
             conn.protocol_error().is_some(),
             "binding overlay surface as inner_surface must raise Wayland protocol error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_client_set_inner_surface_cannot_hijack_or_clear_active_surface() {
+        use harness_glass_protocol::client::{
+            z_glass_shell_v1 as c_gshell, z_glass_surface_v1 as c_gsurf,
+        };
+        use std::os::unix::io::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer as c_buf, wl_compositor as c_comp, wl_registry as c_registry,
+            wl_shm as c_shm, wl_shm_pool as c_pool, wl_surface as c_surface,
+        };
+        use wayland_client::{Connection, Dispatch as CDispatch, QueueHandle};
+
+        #[derive(Default)]
+        struct IsoClient {
+            compositor: Option<c_comp::WlCompositor>,
+            shm: Option<c_shm::WlShm>,
+            glass_shell: Option<c_gshell::ZGlassShellV1>,
+        }
+        impl CDispatch<c_registry::WlRegistry, ()> for IsoClient {
+            fn event(
+                state: &mut Self,
+                reg: &c_registry::WlRegistry,
+                ev: c_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let c_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    if interface == "wl_compositor" && state.compositor.is_none() {
+                        state.compositor = Some(reg.bind(name, version.min(4), qh, ()));
+                    } else if interface == "wl_shm" && state.shm.is_none() {
+                        state.shm = Some(reg.bind(name, 1, qh, ()));
+                    } else if interface == "z_glass_shell_v1" && state.glass_shell.is_none() {
+                        state.glass_shell = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
+                }
+            }
+        }
+        impl CDispatch<c_comp::WlCompositor, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_comp::WlCompositor, _: c_comp::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_surface::WlSurface, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_surface::WlSurface, _: c_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_shm::WlShm, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_shm::WlShm, _: c_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_pool::WlShmPool, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_pool::WlShmPool, _: c_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_buf::WlBuffer, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_buf::WlBuffer, _: c_buf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_gshell::ZGlassShellV1, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_gshell::ZGlassShellV1, _: c_gshell::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_gsurf::ZGlassSurfaceV1, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_gsurf::ZGlassSurfaceV1, _: c_gsurf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("lg-wl-iso-")
+            .tempdir()
+            .expect("tempdir");
+        let mut server = WaylandCompositorServer::start(dir.path(), "wayland-iso-0", 320, 200)
+            .expect("start server");
+
+        let connect = |srv: &mut WaylandCompositorServer| {
+            let stream = UnixStream::connect(&srv.socket_path).expect("connect");
+            let conn = Connection::from_socket(stream).expect("conn");
+            let mut eq = conn.new_event_queue::<IsoClient>();
+            let qh = eq.handle();
+            let _reg = conn.display().get_registry(&qh, ());
+            let mut st = IsoClient::default();
+            conn.flush().unwrap();
+            for _ in 0..12 {
+                srv.poll_once().unwrap();
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq.dispatch_pending(&mut st);
+                if st.compositor.is_some() && st.shm.is_some() && st.glass_shell.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            (conn, eq, qh, st)
+        };
+
+        let (conn_a, _eq_a, qh_a, client_a) = connect(&mut server);
+        let (conn_b, _eq_b, qh_b, client_b) = connect(&mut server);
+
+        // 客户端 A 建立活动玻璃窗口 + 夹层表面 (像素签名 [0xAA, 0xBB, 0xCC, 0xFF])
+        let (w, h) = (64i32, 64i32);
+        let inner_a = client_a.compositor.as_ref().unwrap().create_surface(&qh_a, ());
+        let overlay_a = client_a.compositor.as_ref().unwrap().create_surface(&qh_a, ());
+        let gsurf_a = client_a
+            .glass_shell
+            .as_ref()
+            .unwrap()
+            .get_glass_surface(&overlay_a, &qh_a, ());
+        gsurf_a.set_inner_surface(Some(&inner_a));
+        let mut bytes_a = vec![0u8; (w * h * 4) as usize];
+        bytes_a[0..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+        let fd_in_a = make_memfd(&bytes_a);
+        let pool_in_a = client_a
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(fd_in_a.as_fd(), w * h * 4, &qh_a, ());
+        let buf_in_a =
+            pool_in_a.create_buffer(0, w, h, w * 4, c_shm::Format::Argb8888, &qh_a, ());
+        inner_a.attach(Some(&buf_in_a), 0, 0);
+        inner_a.commit();
+
+        let fd_ov_a = make_memfd(&vec![0u8; (w * h * 4) as usize]);
+        let pool_ov_a = client_a
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(fd_ov_a.as_fd(), w * h * 4, &qh_a, ());
+        let buf_ov_a =
+            pool_ov_a.create_buffer(0, w, h, w * 4, c_shm::Format::Argb8888, &qh_a, ());
+        overlay_a.attach(Some(&buf_ov_a), 0, 0);
+        overlay_a.commit();
+        conn_a.flush().unwrap();
+
+        for _ in 0..15 {
+            server.poll_once().unwrap();
+            if server.state.latest_frame.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let orig_inner_id = server
+            .state
+            .active_inner_surface
+            .as_ref()
+            .expect("client A inner surface active")
+            .id();
+        assert_eq!(
+            &server
+                .state
+                .latest_frame
+                .as_ref()
+                .unwrap()
+                .inner_bgra
+                .as_ref()
+                .unwrap()[0..4],
+            &[0xAA, 0xBB, 0xCC, 0xFF]
+        );
+
+        // 客户端 B（非活动窗口）尝试 set_inner_surface(None) 清空活动夹层，并尝试注入自身夹层 inner_b
+        let overlay_b = client_b.compositor.as_ref().unwrap().create_surface(&qh_b, ());
+        let inner_b = client_b.compositor.as_ref().unwrap().create_surface(&qh_b, ());
+        let gsurf_b = client_b
+            .glass_shell
+            .as_ref()
+            .unwrap()
+            .get_glass_surface(&overlay_b, &qh_b, ());
+        gsurf_b.set_inner_surface(None);
+        gsurf_b.set_inner_surface(Some(&inner_b));
+        let mut bytes_b = vec![0u8; (w * h * 4) as usize];
+        bytes_b[0..4].copy_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+        let fd_in_b = make_memfd(&bytes_b);
+        let pool_in_b = client_b
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(fd_in_b.as_fd(), w * h * 4, &qh_b, ());
+        let buf_in_b =
+            pool_in_b.create_buffer(0, w, h, w * 4, c_shm::Format::Argb8888, &qh_b, ());
+        inner_b.attach(Some(&buf_in_b), 0, 0);
+        inner_b.commit();
+        conn_b.flush().unwrap();
+
+        for _ in 0..12 {
+            server.poll_once().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // 断言客户端 A 的活动夹层与像素未被客户端 B 清除或劫持
+        assert_eq!(
+            server
+                .state
+                .active_inner_surface
+                .as_ref()
+                .expect("client A inner surface must stay active")
+                .id(),
+            orig_inner_id
+        );
+        assert_eq!(
+            &server
+                .state
+                .latest_frame
+                .as_ref()
+                .unwrap()
+                .inner_bgra
+                .as_ref()
+                .expect("client A inner_bgra must remain intact")[0..4],
+            &[0xAA, 0xBB, 0xCC, 0xFF]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroying_active_inner_surface_clears_active_inner_and_frame_state() {
+        use harness_glass_protocol::client::{
+            z_glass_shell_v1 as c_gshell, z_glass_surface_v1 as c_gsurf,
+        };
+        use std::os::unix::io::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer as c_buf, wl_compositor as c_comp, wl_registry as c_registry,
+            wl_shm as c_shm, wl_shm_pool as c_pool, wl_surface as c_surface,
+        };
+        use wayland_client::{Connection, Dispatch as CDispatch, QueueHandle};
+
+        #[derive(Default)]
+        struct DestroyClient {
+            compositor: Option<c_comp::WlCompositor>,
+            shm: Option<c_shm::WlShm>,
+            glass_shell: Option<c_gshell::ZGlassShellV1>,
+        }
+        impl CDispatch<c_registry::WlRegistry, ()> for DestroyClient {
+            fn event(
+                state: &mut Self,
+                reg: &c_registry::WlRegistry,
+                ev: c_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let c_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    if interface == "wl_compositor" && state.compositor.is_none() {
+                        state.compositor = Some(reg.bind(name, version.min(4), qh, ()));
+                    } else if interface == "wl_shm" && state.shm.is_none() {
+                        state.shm = Some(reg.bind(name, 1, qh, ()));
+                    } else if interface == "z_glass_shell_v1" && state.glass_shell.is_none() {
+                        state.glass_shell = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
+                }
+            }
+        }
+        impl CDispatch<c_comp::WlCompositor, ()> for DestroyClient {
+            fn event(_: &mut Self, _: &c_comp::WlCompositor, _: c_comp::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_surface::WlSurface, ()> for DestroyClient {
+            fn event(_: &mut Self, _: &c_surface::WlSurface, _: c_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_shm::WlShm, ()> for DestroyClient {
+            fn event(_: &mut Self, _: &c_shm::WlShm, _: c_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_pool::WlShmPool, ()> for DestroyClient {
+            fn event(_: &mut Self, _: &c_pool::WlShmPool, _: c_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_buf::WlBuffer, ()> for DestroyClient {
+            fn event(_: &mut Self, _: &c_buf::WlBuffer, _: c_buf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_gshell::ZGlassShellV1, ()> for DestroyClient {
+            fn event(_: &mut Self, _: &c_gshell::ZGlassShellV1, _: c_gshell::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_gsurf::ZGlassSurfaceV1, ()> for DestroyClient {
+            fn event(_: &mut Self, _: &c_gsurf::ZGlassSurfaceV1, _: c_gsurf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("lg-wl-destroy-")
+            .tempdir()
+            .expect("tempdir");
+        let mut server = WaylandCompositorServer::start(dir.path(), "wayland-dst-0", 320, 200)
+            .expect("start server");
+        let stream = UnixStream::connect(&server.socket_path).expect("connect");
+        let conn = Connection::from_socket(stream).expect("conn");
+        let mut eq = conn.new_event_queue::<DestroyClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = DestroyClient::default();
+        conn.flush().unwrap();
+        for _ in 0..12 {
+            server.poll_once().unwrap();
+            if let Some(g) = conn.prepare_read() {
+                let _ = g.read();
+            }
+            let _ = eq.dispatch_pending(&mut client);
+            if client.compositor.is_some()
+                && client.shm.is_some()
+                && client.glass_shell.is_some()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let (w, h) = (64i32, 64i32);
+        let inner_surf = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let overlay_surf = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let gsurf = client
+            .glass_shell
+            .as_ref()
+            .unwrap()
+            .get_glass_surface(&overlay_surf, &qh, ());
+        gsurf.set_inner_surface(Some(&inner_surf));
+        let fd_in = make_memfd(&vec![0x55u8; (w * h * 4) as usize]);
+        let pool_in = client
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(fd_in.as_fd(), w * h * 4, &qh, ());
+        let buf_in = pool_in.create_buffer(0, w, h, w * 4, c_shm::Format::Argb8888, &qh, ());
+        inner_surf.attach(Some(&buf_in), 0, 0);
+        inner_surf.commit();
+
+        let fd_ov = make_memfd(&vec![0u8; (w * h * 4) as usize]);
+        let pool_ov = client
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(fd_ov.as_fd(), w * h * 4, &qh, ());
+        let buf_ov = pool_ov.create_buffer(0, w, h, w * 4, c_shm::Format::Argb8888, &qh, ());
+        overlay_surf.attach(Some(&buf_ov), 0, 0);
+        overlay_surf.commit();
+        conn.flush().unwrap();
+
+        for _ in 0..15 {
+            server.poll_once().unwrap();
+            if server.state.latest_frame.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(server.state.active_inner_surface.is_some());
+        assert!(server.state.latest_frame.as_ref().unwrap().inner_bgra.is_some());
+
+        // 不先调 set_inner_surface(None)，直接 wl_surface.destroy() 销毁活动夹层表面
+        inner_surf.destroy();
+        conn.flush().unwrap();
+        for _ in 0..15 {
+            server.poll_once().unwrap();
+            if server.state.active_inner_surface.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            server.state.active_inner_surface.is_none(),
+            "wl_surface.destroy must clear active_inner_surface"
+        );
+        assert!(
+            server.state.inner_bgra.is_none(),
+            "wl_surface.destroy must clear CompositorState::inner_bgra"
+        );
+        assert!(
+            server.state.latest_frame.as_ref().unwrap().inner_bgra.is_none(),
+            "wl_surface.destroy must clear latest_frame.inner_bgra"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inner_surface_shm_to_dmabuf_switch_clears_stale_bgra_and_releases_shm_buffer() {
+        use harness_glass_protocol::client::{
+            z_glass_shell_v1 as c_gshell, z_glass_surface_v1 as c_gsurf,
+        };
+        use std::os::unix::io::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer as c_buf, wl_compositor as c_comp, wl_registry as c_registry,
+            wl_shm as c_shm, wl_shm_pool as c_pool, wl_surface as c_surface,
+        };
+        use wayland_client::{Connection, Dispatch as CDispatch, QueueHandle};
+        use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+            zwp_linux_buffer_params_v1 as c_params, zwp_linux_dmabuf_v1 as c_dmabuf,
+        };
+
+        #[derive(Default)]
+        struct SwitchClient {
+            compositor: Option<c_comp::WlCompositor>,
+            shm: Option<c_shm::WlShm>,
+            glass_shell: Option<c_gshell::ZGlassShellV1>,
+            dmabuf: Option<c_dmabuf::ZwpLinuxDmabufV1>,
+            shm_inner_released: bool,
+        }
+        impl CDispatch<c_registry::WlRegistry, ()> for SwitchClient {
+            fn event(
+                state: &mut Self,
+                reg: &c_registry::WlRegistry,
+                ev: c_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let c_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    if interface == "wl_compositor" && state.compositor.is_none() {
+                        state.compositor = Some(reg.bind(name, version.min(4), qh, ()));
+                    } else if interface == "wl_shm" && state.shm.is_none() {
+                        state.shm = Some(reg.bind(name, 1, qh, ()));
+                    } else if interface == "z_glass_shell_v1" && state.glass_shell.is_none() {
+                        state.glass_shell = Some(reg.bind(name, version.min(4), qh, ()));
+                    } else if interface == "zwp_linux_dmabuf_v1" && state.dmabuf.is_none() {
+                        state.dmabuf = Some(reg.bind(name, version.min(3), qh, ()));
+                    }
+                }
+            }
+        }
+        impl CDispatch<c_comp::WlCompositor, ()> for SwitchClient {
+            fn event(_: &mut Self, _: &c_comp::WlCompositor, _: c_comp::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_surface::WlSurface, ()> for SwitchClient {
+            fn event(_: &mut Self, _: &c_surface::WlSurface, _: c_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_shm::WlShm, ()> for SwitchClient {
+            fn event(_: &mut Self, _: &c_shm::WlShm, _: c_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_pool::WlShmPool, ()> for SwitchClient {
+            fn event(_: &mut Self, _: &c_pool::WlShmPool, _: c_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_buf::WlBuffer, bool> for SwitchClient {
+            fn event(
+                state: &mut Self,
+                _: &c_buf::WlBuffer,
+                ev: c_buf::Event,
+                track_shm_inner: &bool,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if *track_shm_inner && matches!(ev, c_buf::Event::Release) {
+                    state.shm_inner_released = true;
+                }
+            }
+        }
+        impl CDispatch<c_gshell::ZGlassShellV1, ()> for SwitchClient {
+            fn event(_: &mut Self, _: &c_gshell::ZGlassShellV1, _: c_gshell::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_gsurf::ZGlassSurfaceV1, ()> for SwitchClient {
+            fn event(_: &mut Self, _: &c_gsurf::ZGlassSurfaceV1, _: c_gsurf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_dmabuf::ZwpLinuxDmabufV1, ()> for SwitchClient {
+            fn event(_: &mut Self, _: &c_dmabuf::ZwpLinuxDmabufV1, _: c_dmabuf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_params::ZwpLinuxBufferParamsV1, ()> for SwitchClient {
+            fn event(_: &mut Self, _: &c_params::ZwpLinuxBufferParamsV1, _: c_params::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("lg-wl-sw-")
+            .tempdir()
+            .expect("tempdir");
+        let mut server = WaylandCompositorServer::start_with_dmabuf(
+            dir.path(),
+            "wayland-sw-0",
+            320,
+            200,
+            true,
+        )
+        .expect("start server");
+        let stream = UnixStream::connect(&server.socket_path).expect("connect");
+        let conn = Connection::from_socket(stream).expect("conn");
+        let mut eq = conn.new_event_queue::<SwitchClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = SwitchClient::default();
+        conn.flush().unwrap();
+        for _ in 0..12 {
+            server.poll_once().unwrap();
+            if let Some(g) = conn.prepare_read() {
+                let _ = g.read();
+            }
+            let _ = eq.dispatch_pending(&mut client);
+            if client.compositor.is_some()
+                && client.shm.is_some()
+                && client.glass_shell.is_some()
+                && client.dmabuf.is_some()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let (w, h) = (64i32, 64i32);
+        let inner_surf = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let overlay_surf = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let gsurf = client
+            .glass_shell
+            .as_ref()
+            .unwrap()
+            .get_glass_surface(&overlay_surf, &qh, ());
+        gsurf.set_inner_surface(Some(&inner_surf));
+
+        // Step 1: 先以 wl_shm 提交夹层 + overlay，建立活动帧
+        let fd_in = make_memfd(&vec![0x77u8; (w * h * 4) as usize]);
+        let pool_in = client
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(fd_in.as_fd(), w * h * 4, &qh, ());
+        let buf_in_shm =
+            pool_in.create_buffer(0, w, h, w * 4, c_shm::Format::Argb8888, &qh, true);
+        inner_surf.attach(Some(&buf_in_shm), 0, 0);
+        inner_surf.commit();
+
+        let fd_ov = make_memfd(&vec![0u8; (w * h * 4) as usize]);
+        let pool_ov = client
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(fd_ov.as_fd(), w * h * 4, &qh, ());
+        let buf_ov = pool_ov.create_buffer(0, w, h, w * 4, c_shm::Format::Argb8888, &qh, false);
+        overlay_surf.attach(Some(&buf_ov), 0, 0);
+        overlay_surf.commit();
+        conn.flush().unwrap();
+
+        for _ in 0..15 {
+            server.poll_once().unwrap();
+            if server.state.latest_frame.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(server.state.latest_frame.as_ref().unwrap().inner_bgra.is_some());
+
+        // Step 2: 同一夹层表面切换至 DMA-BUF 提交
+        let dmabuf_fd = make_memfd(&vec![0x99u8; (w * h * 4) as usize]);
+        let params = client.dmabuf.as_ref().unwrap().create_params(&qh, ());
+        params.add(dmabuf_fd.as_fd(), 0, 0, (w * 4) as u32, 0, 0);
+        let buf_in_dma = params.create_immed(
+            w,
+            h,
+            crate::dmabuf::DRM_FORMAT_ARGB8888,
+            c_params::Flags::empty(),
+            &qh,
+            false,
+        );
+        inner_surf.attach(Some(&buf_in_dma), 0, 0);
+        inner_surf.commit();
+        conn.flush().unwrap();
+
+        for _ in 0..15 {
+            server.poll_once().unwrap();
+            let _ = server.display.flush_clients();
+            if let Some(g) = conn.prepare_read() {
+                let _ = g.read();
+            }
+            let _ = eq.dispatch_pending(&mut client);
+            if client.shm_inner_released
+                && server
+                    .state
+                    .latest_frame
+                    .as_ref()
+                    .is_some_and(|f| f.inner_dmabuf.is_some())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            client.shm_inner_released,
+            "switching inner_surface from wl_shm to DMA-BUF must release previous SHM wl_buffer"
+        );
+        assert!(
+            server.state.inner_bgra.is_none(),
+            "CompositorState::inner_bgra must be cleared on switch to DMA-BUF"
+        );
+        let frame = server.state.latest_frame.as_ref().unwrap();
+        assert!(
+            frame.inner_bgra.is_none(),
+            "CommittedFrame::inner_bgra must be cleared on switch to DMA-BUF"
+        );
+        assert!(
+            frame.inner_dmabuf.is_some(),
+            "CommittedFrame::inner_dmabuf must be populated"
         );
     }
 }

@@ -299,9 +299,10 @@ impl GlassCounter {
                     .and_then(|idx| old_cols.get(idx));
 
                 let mut col = ReelColumn::at_rest(target_digit);
-                let carried = was.is_some_and(|w| !w.done);
-                if let Some(w) = was {
-                    if carried && w.digit == target_digit && w.start_time <= now {
+                let carried_col = was.filter(|w| !w.done);
+                let carried = carried_col.is_some();
+                if let Some(w) = carried_col {
+                    if w.digit == target_digit && w.start_time <= now {
                         // 正在前往同一目标数字：原样续转
                         col = w.clone();
                         col.done = false;
@@ -311,8 +312,8 @@ impl GlassCounter {
                         continue;
                     }
                 }
-                let from = if carried {
-                    let p = was.unwrap().pos;
+                let from = if let Some(w) = carried_col {
+                    let p = w.pos;
                     ((p % 10.0) + 10.0) % 10.0
                 } else {
                     was.map(|w| w.digit as f32).unwrap_or(0.0)
