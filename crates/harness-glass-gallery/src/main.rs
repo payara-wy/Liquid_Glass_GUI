@@ -26,7 +26,7 @@ use harness_glass_kit::{
 };
 use harness_glass_protocol::client::{z_glass_shell_v1, z_glass_surface_v1};
 use memmap2::MmapMut;
-use smithay_liquid_glass::PhysicalRect;
+use smithay_liquid_glass::{GlassRuntimeConfig, PhysicalRect};
 use tiny_skia::Pixmap;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
@@ -367,13 +367,19 @@ struct GalleryApp {
     underlay_surface: Option<wl_surface::WlSurface>,
     underlay_shm: Option<DoubleShmPool>,
 
-    /// Surface 2: Glass + Foreground Overlay（绑定 z_glass_surface_v1 v3，2-slot 双缓冲防撕裂）
+    /// Surface 2: Glass Sandwich Inner Content（绑定 z_glass_surface_v1 v4 set_inner_surface，清晰内嵌图标层）
+    inner_surface: Option<wl_surface::WlSurface>,
+    inner_shm: Option<DoubleShmPool>,
+    inner_bound: bool,
+
+    /// Surface 3: Glass + Foreground Overlay（绑定 z_glass_surface_v1 v4，2-slot 双缓冲防撕裂）
     overlay_surface: Option<wl_surface::WlSurface>,
     glass_surface: Option<z_glass_surface_v1::ZGlassSurfaceV1>,
     overlay_shm: Option<DoubleShmPool>,
 
-    /// 内存换流畅度：持久化复用双 `Pixmap`、三层保留缓存（Static/Dynamic/Transient）与 6 域精确版本号追踪器
+    /// 内存换流畅度：持久化复用三 `Pixmap`（underlay + inner + overlay）、三层保留缓存与 6 域精确版本号追踪器
     underlay_px: Option<Pixmap>,
+    inner_px: Option<Pixmap>,
     overlay_px: Option<Pixmap>,
     panels_scratch: Vec<smithay_liquid_glass::PendingGlassPanel>,
     retained: RetainedLayerCache,
@@ -399,6 +405,8 @@ struct GalleryApp {
     stage_animating: bool,
     frame_callback_pending: bool,
     feedback_timer: f32,
+    /// 双内容波浪翻面 Theme Turn 待切换的新主题（首帧保留旧主题供合成器捕获 `uPrevFrame`，提交后即刻切换至新主题）
+    pending_theme_turn: Option<GlassPalette>,
 }
 
 impl GalleryApp {
@@ -440,10 +448,14 @@ impl GalleryApp {
             dmabuf_caps: DmaBufClientCapabilities::default(),
             underlay_surface: None,
             underlay_shm: None,
+            inner_surface: None,
+            inner_shm: None,
+            inner_bound: false,
             overlay_surface: None,
             glass_surface: None,
             overlay_shm: None,
             underlay_px: None,
+            inner_px: None,
             overlay_px: None,
             panels_scratch: Vec::with_capacity(64),
             retained: RetainedLayerCache::new(retained_enabled),
@@ -468,6 +480,95 @@ impl GalleryApp {
             stage_animating: false,
             frame_callback_pending: false,
             feedback_timer: 0.0,
+            pending_theme_turn: None,
+        }
+    }
+
+    /// 切换浅色/深色主题：
+    /// - 当 `wave_effects_enabled == false`（默认）：干净瞬间切换，零波浪、零 `uPrevFrame` 显存开销；
+    /// - 当 `wave_effects_enabled == true`：触发 1:1 双内容波浪翻面 Theme Turn（首帧捕获旧画面 → `dusk=0.09` 聚拢 → 89 微粒波浪翻面露出新主题）。
+    fn toggle_theme_from(&mut self, origin_px: [f32; 2], explicit_target: Option<GlassPalette>) {
+        let target = explicit_target.unwrap_or_else(|| {
+            if self.palette.is_light() {
+                GlassPalette::dark()
+            } else {
+                GlassPalette::light()
+            }
+        });
+        if target.is_light() == self.palette.is_light() && self.pending_theme_turn.is_none() {
+            return;
+        }
+        if !self.cfg.wave_effects_enabled {
+            self.pending_theme_turn = None;
+            self.cfg.theme_turn_sweep.active = false;
+            self.palette = target;
+            self.cfg.stage.sync_palette(self.palette);
+            self.tracker.bump(InvalidationDomain::Style);
+            self.needs_redraw = true;
+            self.show_feedback(if target.is_light() {
+                "Theme: Light".into()
+            } else {
+                "Theme: Dark".into()
+            });
+        } else {
+            // 保留旧主题 1 帧供合成器捕获 uPrevFrame，随后立即切至新主题并由 89 微粒折射波翻面露出
+            self.pending_theme_turn = Some(target);
+            self.cfg
+                .theme_turn_sweep
+                .trigger_theme_turn(origin_px, target.is_light());
+            self.tracker.bump(InvalidationDomain::Dynamic);
+            self.stage_animating = true;
+            self.last_tick = Instant::now();
+            self.needs_redraw = true;
+            self.show_feedback(if target.is_light() {
+                "Theme Turn → Light".into()
+            } else {
+                "Theme Turn → Dark".into()
+            });
+        }
+    }
+
+    /// 切换可选波浪附加动画总开关（默认关闭）；关闭时立即停止一切进行中的色波并落地未完成的主题切换。
+    fn toggle_wave_effects(&mut self) {
+        self.cfg.wave_effects_enabled = !self.cfg.wave_effects_enabled;
+        if !self.cfg.wave_effects_enabled {
+            self.cfg.theme_turn_sweep.active = false;
+            self.cfg.stage.p4_live_playing = false;
+            if let Some(target) = self.pending_theme_turn.take() {
+                self.palette = target;
+                self.cfg.stage.sync_palette(self.palette);
+                self.tracker.bump(InvalidationDomain::Style);
+            }
+        }
+        self.tracker.bump(InvalidationDomain::Content);
+        self.tracker.bump(InvalidationDomain::Dynamic);
+        self.needs_redraw = true;
+        self.show_feedback(if self.cfg.wave_effects_enabled {
+            "Wave Effects: ON (Optional)".into()
+        } else {
+            "Wave Effects: OFF".into()
+        });
+    }
+
+    fn show_feedback(&mut self, msg: String) {
+        if !self.transient_demo {
+            self.transient.cursor_visible = false;
+            self.transient.cursor_pos = (
+                self.pointer_pos
+                    .0
+                    .clamp(24.0, (self.width as f32 - 260.0).max(24.0)),
+                self.pointer_pos
+                    .1
+                    .clamp(48.0, (self.height as f32 - 48.0).max(48.0)),
+            );
+            self.transient.tooltip = Some(msg);
+            self.feedback_timer = 1.6;
+            self.tracker.bump(InvalidationDomain::Transient);
+            if !self.stage_animating {
+                self.last_tick = Instant::now();
+            }
+            self.stage_animating = true;
+            self.needs_redraw = true;
         }
     }
 
@@ -525,12 +626,7 @@ impl GalleryApp {
                 GlassThemeMode::Light => GlassPalette::light(),
                 GlassThemeMode::Dark => GlassPalette::dark(),
             };
-            if new_pal.is_light() != self.palette.is_light() {
-                self.palette = new_pal;
-                self.cfg.stage.sync_palette(self.palette);
-                self.tracker.bump(InvalidationDomain::Style);
-                self.needs_redraw = true;
-            }
+            self.toggle_theme_from([self.pointer_pos.0, self.pointer_pos.1], Some(new_pal));
         }
         if upd.static_dirty {
             self.tracker.bump(InvalidationDomain::Content);
@@ -541,23 +637,9 @@ impl GalleryApp {
             self.needs_redraw = true;
         }
         if let Some(msg) = upd.feedback {
-            if !self.transient_demo {
-                self.transient.cursor_visible = false;
-                self.transient.cursor_pos = (
-                    self.pointer_pos
-                        .0
-                        .clamp(24.0, (self.width as f32 - 260.0).max(24.0)),
-                    self.pointer_pos
-                        .1
-                        .clamp(48.0, (self.height as f32 - 48.0).max(48.0)),
-                );
-                self.transient.tooltip = Some(msg);
-                self.feedback_timer = 1.6;
-                self.tracker.bump(InvalidationDomain::Transient);
-                self.needs_redraw = true;
-            }
+            self.show_feedback(msg);
         }
-        if upd.needs_anim || self.feedback_timer > 0.0 {
+        if upd.needs_anim || self.feedback_timer > 0.0 || self.cfg.theme_turn_sweep.active {
             if !self.stage_animating {
                 self.last_tick = Instant::now();
             }
@@ -571,6 +653,9 @@ impl GalleryApp {
             if self.underlay_surface.is_none() {
                 self.underlay_surface = Some(comp.create_surface(qh, ()));
             }
+            if self.inner_surface.is_none() {
+                self.inner_surface = Some(comp.create_surface(qh, ()));
+            }
             if self.overlay_surface.is_none() {
                 self.overlay_surface = Some(comp.create_surface(qh, ()));
             }
@@ -580,11 +665,19 @@ impl GalleryApp {
                 self.glass_surface = Some(gs.get_glass_surface(surf, qh, ()));
             }
         }
+        if !self.inner_bound {
+            if let (Some(gs), Some(i_surf)) = (&self.glass_surface, &self.inner_surface) {
+                if gs.version() >= 4 {
+                    gs.set_inner_surface(Some(i_surf));
+                    self.inner_bound = true;
+                }
+            }
+        }
         let Some(shm) = &self.shm else {
             return;
         };
 
-        // 按原生物理像素尺寸（logical * output_scale）原子对齐分配全部 4 份缓冲：
+        // 按原生物理像素尺寸（logical * output_scale）原子对齐分配全部 6 份缓冲（underlay + inner + overlay）：
         // 若任一份 OOM 失败，整体回滚保留上一套一致尺寸缓冲，绝不产生 DoubleShmPool/Pixmap 失配与空白帧！
         let (buf_w, buf_h) = self.buffer_size();
         let all_match = self
@@ -592,11 +685,19 @@ impl GalleryApp {
             .as_ref()
             .is_some_and(|p| p.matches_size(buf_w, buf_h))
             && self
+                .inner_shm
+                .as_ref()
+                .is_some_and(|p| p.matches_size(buf_w, buf_h))
+            && self
                 .overlay_shm
                 .as_ref()
                 .is_some_and(|p| p.matches_size(buf_w, buf_h))
             && self
                 .underlay_px
+                .as_ref()
+                .is_some_and(|p| p.width() == buf_w && p.height() == buf_h)
+            && self
+                .inner_px
                 .as_ref()
                 .is_some_and(|p| p.width() == buf_w && p.height() == buf_h)
             && self
@@ -607,8 +708,11 @@ impl GalleryApp {
             return;
         }
 
-        let (Some(u_px), Some(o_px)) = (Pixmap::new(buf_w, buf_h), Pixmap::new(buf_w, buf_h))
-        else {
+        let (Some(u_px), Some(i_px), Some(o_px)) = (
+            Pixmap::new(buf_w, buf_h),
+            Pixmap::new(buf_w, buf_h),
+            Pixmap::new(buf_w, buf_h),
+        ) else {
             eprintln!(
                 "[harness-glass-gallery] warning: allocate Pixmap ({buf_w}x{buf_h}) failed; keeping previous consistent buffers"
             );
@@ -619,6 +723,15 @@ impl GalleryApp {
             Err(err) => {
                 eprintln!(
                     "[harness-glass-gallery] warning: allocate underlay wl_shm ({buf_w}x{buf_h}) failed: {err}; keeping previous consistent buffers"
+                );
+                return;
+            }
+        };
+        let i_shm = match DoubleShmPool::create(shm, buf_w, buf_h, qh) {
+            Ok(pool) => pool,
+            Err(err) => {
+                eprintln!(
+                    "[harness-glass-gallery] warning: allocate inner wl_shm ({buf_w}x{buf_h}) failed: {err}; keeping previous consistent buffers"
                 );
                 return;
             }
@@ -634,8 +747,10 @@ impl GalleryApp {
         };
 
         self.underlay_px = Some(u_px);
+        self.inner_px = Some(i_px);
         self.overlay_px = Some(o_px);
         self.underlay_shm = Some(u_shm);
+        self.inner_shm = Some(i_shm);
         self.overlay_shm = Some(o_shm);
         self.tracker.set_viewport(self.width, self.height);
         self.retained.invalidate();
@@ -644,36 +759,47 @@ impl GalleryApp {
     fn render_and_commit(&mut self, qh: &QueueHandle<Self>) {
         self.ensure_surfaces(qh);
 
+        let use_inner = self.inner_bound;
         let (
             Some(u_surf),
             Some(u_shm),
+            Some(i_surf),
+            Some(i_shm),
             Some(o_surf),
             Some(o_shm),
             Some(underlay_px),
+            Some(inner_px),
             Some(overlay_px),
         ) = (
             self.underlay_surface.as_ref(),
             self.underlay_shm.as_mut(),
+            self.inner_surface.as_ref(),
+            self.inner_shm.as_mut(),
             self.overlay_surface.as_ref(),
             self.overlay_shm.as_mut(),
             self.underlay_px.as_mut(),
+            self.inner_px.as_mut(),
             self.overlay_px.as_mut(),
         ) else {
             return;
         };
 
-        // 统一核验四份缓冲尺寸完全一致，杜绝局部降级提交失配空白帧
+        // 统一核验六份缓冲尺寸完全一致，杜绝局部降级提交失配空白帧
         let (buf_w, buf_h) = (underlay_px.width(), underlay_px.height());
-        if overlay_px.width() != buf_w
+        if inner_px.width() != buf_w
+            || inner_px.height() != buf_h
+            || overlay_px.width() != buf_w
             || overlay_px.height() != buf_h
             || !u_shm.matches_size(buf_w, buf_h)
+            || !i_shm.matches_size(buf_w, buf_h)
             || !o_shm.matches_size(buf_w, buf_h)
         {
             return;
         }
 
         // 若任一表面的双缓冲槽位均被合成器占用，暂缓渲染等待 wl_buffer::Event::Release 到达（避免帧内读写竞争与丢失脏区）
-        if !u_shm.has_free_slot() || !o_shm.has_free_slot() {
+        if !u_shm.has_free_slot() || (use_inner && !i_shm.has_free_slot()) || !o_shm.has_free_slot()
+        {
             self.needs_redraw = true;
             return;
         }
@@ -690,54 +816,112 @@ impl GalleryApp {
         let _scale_guard = painter.push_scale(buf_scale as f32);
 
         // 三层正式渲染管线：Static Layer（6 域精确失效）→ Dynamic Layer（Sweep/动画）→ Transient Layer（光标/提示/拖拽）
-        let res = self.retained.render_three_layers(
-            painter,
-            self.tracker.static_stamp(),
-            self.tracker.dynamic_version(),
-            self.tracker.transient_version(),
-            underlay_px,
-            overlay_px,
-            &mut self.panels_scratch,
-            &mut sweep,
-            |painter, u, o, p| {
-                let mut static_sweep = None;
-                let mut static_frame = GlassFrameBuilder {
-                    palette,
-                    painter,
-                    underlay: u,
-                    overlay: o,
-                    panels: p,
-                    sweep: &mut static_sweep,
-                    pointer_pos,
-                };
-                render_gallery_page_static(&mut static_frame, cfg);
-            },
-            |painter, u, o, p, sw| {
-                let mut dyn_frame = GlassFrameBuilder {
-                    palette,
-                    painter,
-                    underlay: u,
-                    overlay: o,
-                    panels: p,
-                    sweep: sw,
-                    pointer_pos,
-                };
-                render_gallery_page_dynamic(&mut dyn_frame, cfg)
-            },
-            |painter, u, o, p| {
-                let mut trans_sweep = None;
-                let mut trans_frame = GlassFrameBuilder {
-                    palette,
-                    painter,
-                    underlay: u,
-                    overlay: o,
-                    panels: p,
-                    sweep: &mut trans_sweep,
-                    pointer_pos,
-                };
-                render_gallery_page_transient(&mut trans_frame, transient)
-            },
-        );
+        let res = if use_inner {
+            self.retained.render_three_layers_with_inner(
+                painter,
+                self.tracker.static_stamp(),
+                self.tracker.dynamic_version(),
+                self.tracker.transient_version(),
+                underlay_px,
+                inner_px,
+                overlay_px,
+                &mut self.panels_scratch,
+                &mut sweep,
+                |painter, u, inn, o, p| {
+                    let mut static_sweep = None;
+                    let mut static_frame = GlassFrameBuilder {
+                        palette,
+                        painter,
+                        underlay: u,
+                        inner: Some(inn),
+                        overlay: o,
+                        panels: p,
+                        sweep: &mut static_sweep,
+                        pointer_pos,
+                    };
+                    render_gallery_page_static(&mut static_frame, cfg);
+                },
+                |painter, u, inn, o, p, sw| {
+                    let mut dyn_frame = GlassFrameBuilder {
+                        palette,
+                        painter,
+                        underlay: u,
+                        inner: Some(inn),
+                        overlay: o,
+                        panels: p,
+                        sweep: sw,
+                        pointer_pos,
+                    };
+                    render_gallery_page_dynamic(&mut dyn_frame, cfg)
+                },
+                |painter, u, inn, o, p| {
+                    let mut trans_sweep = None;
+                    let mut trans_frame = GlassFrameBuilder {
+                        palette,
+                        painter,
+                        underlay: u,
+                        inner: Some(inn),
+                        overlay: o,
+                        panels: p,
+                        sweep: &mut trans_sweep,
+                        pointer_pos,
+                    };
+                    render_gallery_page_transient(&mut trans_frame, transient)
+                },
+            )
+        } else {
+            self.retained.render_three_layers(
+                painter,
+                self.tracker.static_stamp(),
+                self.tracker.dynamic_version(),
+                self.tracker.transient_version(),
+                underlay_px,
+                overlay_px,
+                &mut self.panels_scratch,
+                &mut sweep,
+                |painter, u, o, p| {
+                    let mut static_sweep = None;
+                    let mut static_frame = GlassFrameBuilder {
+                        palette,
+                        painter,
+                        underlay: u,
+                        inner: None,
+                        overlay: o,
+                        panels: p,
+                        sweep: &mut static_sweep,
+                        pointer_pos,
+                    };
+                    render_gallery_page_static(&mut static_frame, cfg);
+                },
+                |painter, u, o, p, sw| {
+                    let mut dyn_frame = GlassFrameBuilder {
+                        palette,
+                        painter,
+                        underlay: u,
+                        inner: None,
+                        overlay: o,
+                        panels: p,
+                        sweep: sw,
+                        pointer_pos,
+                    };
+                    render_gallery_page_dynamic(&mut dyn_frame, cfg)
+                },
+                |painter, u, o, p| {
+                    let mut trans_sweep = None;
+                    let mut trans_frame = GlassFrameBuilder {
+                        palette,
+                        painter,
+                        underlay: u,
+                        inner: None,
+                        overlay: o,
+                        panels: p,
+                        sweep: &mut trans_sweep,
+                        pointer_pos,
+                    };
+                    render_gallery_page_transient(&mut trans_frame, transient)
+                },
+            )
+        };
         let damage = &res.damage_rects;
 
         // 1. 选取空闲 Underlay 槽位做局部 RGBA->BGRA 转换并向 Underlay 表面声明 buffer_scale + damage_buffer
@@ -754,7 +938,21 @@ impl GalleryApp {
             }
         }
 
-        // 2. 通过 z_glass_surface_v1 v3 发射全部液态玻璃与色波参数，并向空闲 Overlay 槽位声明 buffer_scale + 局部更新
+        // 2. 选取空闲 Inner Content 槽位提交「玻璃夹层」清晰内嵌图标层（必须在 Overlay 原子 commit 之前提交！）
+        if use_inner && !damage.is_empty() {
+            if let Some(i_buf) = i_shm.acquire_and_upload(inner_px, damage) {
+                if i_surf.version() >= 3 {
+                    i_surf.set_buffer_scale(buf_scale as i32);
+                }
+                i_surf.attach(Some(i_buf), 0, 0);
+                for d in damage {
+                    i_surf.damage_buffer(d.x, d.y, d.width, d.height);
+                }
+                i_surf.commit();
+            }
+        }
+
+        // 3. 通过 z_glass_surface_v1 v4 发射全部液态玻璃、夹层深度与色波参数，并向空闲 Overlay 槽位声明 buffer_scale + 局部更新
         if let Some(gs) = &self.glass_surface {
             emit_glass_frame(gs, &self.panels_scratch, sweep.as_ref());
         }
@@ -775,6 +973,17 @@ impl GalleryApp {
         }
         o_surf.commit();
         self.needs_redraw = false;
+
+        // 若本帧是 Theme Turn 旧画面快照捕获帧，提交后立即清除捕获位并切换至目标新主题，下帧起由 89 微粒波浪翻面露出新主题
+        if let Some(next_pal) = self.pending_theme_turn.take() {
+            self.cfg.theme_turn_sweep.consume_capture_flag();
+            self.palette = next_pal;
+            self.cfg.stage.sync_palette(self.palette);
+            self.tracker.bump(InvalidationDomain::Style);
+            self.tracker.bump(InvalidationDomain::Dynamic);
+            self.stage_animating = true;
+            self.needs_redraw = true;
+        }
     }
 }
 
@@ -810,7 +1019,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for GalleryApp {
                     state.seat = Some(registry.bind(name, version.min(5), qh, ()));
                 }
                 "z_glass_shell_v1" => {
-                    state.glass_shell = Some(registry.bind(name, version.min(3), qh, ()));
+                    state.glass_shell = Some(registry.bind(name, version.min(4), qh, ()));
                 }
                 _ => {}
             }
@@ -905,6 +1114,16 @@ impl Dispatch<wl_callback::WlCallback, ()> for GalleryApp {
                 state.cfg.stage.step(page, dt, animate_live, &mut swp)
             };
 
+            let mut theme_turn_active = false;
+            if state.cfg.wave_effects_enabled && state.cfg.theme_turn_sweep.active {
+                if state.pending_theme_turn.is_none() {
+                    theme_turn_active = state.cfg.theme_turn_sweep.step(dt);
+                } else {
+                    theme_turn_active = true;
+                }
+                state.tracker.bump(InvalidationDomain::Dynamic);
+            }
+
             if upd.static_dirty {
                 state.tracker.bump(InvalidationDomain::Content);
             }
@@ -914,7 +1133,10 @@ impl Dispatch<wl_callback::WlCallback, ()> for GalleryApp {
 
             if state.animate_live {
                 state.cfg.anim_t += dt;
-                if state.cfg.page == GalleryPage::Sweep && !state.cfg.stage.p4_live_playing {
+                if state.cfg.wave_effects_enabled
+                    && state.cfg.page == GalleryPage::Sweep
+                    && !state.cfg.stage.p4_live_playing
+                {
                     state.cfg.sweep_progress =
                         (state.cfg.sweep_progress + state.sweep_step * (dt * 60.0)) % 1.0;
                 }
@@ -944,8 +1166,15 @@ impl Dispatch<wl_callback::WlCallback, ()> for GalleryApp {
                 }
             }
 
-            state.stage_animating = upd.needs_anim || state.feedback_timer > 0.0;
-            if state.animate_live || state.stage_animating || upd.static_dirty || upd.dynamic_dirty
+            state.stage_animating = upd.needs_anim
+                || state.feedback_timer > 0.0
+                || theme_turn_active
+                || state.pending_theme_turn.is_some();
+            if state.animate_live
+                || state.stage_animating
+                || upd.static_dirty
+                || upd.dynamic_dirty
+                || theme_turn_active
             {
                 state.needs_redraw = true;
             }
@@ -1056,6 +1285,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GalleryApp {
                             }
                             return;
                         }
+                    }
+                    // 页眉主题切换胶囊（Wave Off 瞬间切换；Wave On 触发双内容 Theme Turn 波浪翻面）
+                    if state.cfg.layout.theme_toggle_rect.contains(px, py) {
+                        let (tx, ty) = state.cfg.layout.theme_toggle_rect.center();
+                        state.toggle_theme_from([tx, ty], None);
+                        return;
+                    }
+                    // 页眉可选波浪动画开关（默认关闭 Wave: Off）
+                    if state.cfg.layout.wave_toggle_rect.contains(px, py) {
+                        state.toggle_wave_effects();
+                        return;
                     }
                     // 阻断吸顶页眉区域穿透点击到下方滚动卡片
                     if py < state.cfg.layout.header_h {
@@ -1192,19 +1432,21 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for GalleryApp {
                         state.needs_redraw = true;
                     }
                 }
+                17 => {
+                    // W 键实时切换可选波浪动画开关（默认关闭）
+                    state.toggle_wave_effects();
+                }
                 20 => {
-                    // T 键实时切换浅色/深色主题
-                    state.palette = if state.palette.is_light() {
-                        GlassPalette::dark()
-                    } else {
-                        GlassPalette::light()
-                    };
-                    state.cfg.stage.sync_palette(state.palette);
-                    state.tracker.bump(InvalidationDomain::Style);
-                    state.needs_redraw = true;
+                    // T 键实时切换浅色/深色主题（遵循 wave_effects_enabled）
+                    let (tx, ty) = state.cfg.layout.theme_toggle_rect.center();
+                    state.toggle_theme_from([tx, ty], None);
                 }
                 57 => {
-                    // Space 切换波源方向并立即发射 Pass 5 色波（Style + Dynamic 精确失效）
+                    // Space 切换波源方向并发射 Pass 5 色波（仅在波浪附加动画已开启时触发）
+                    if !state.cfg.wave_effects_enabled {
+                        state.show_feedback("Wave Effects OFF — press [W] or click 'Wave: Off'".into());
+                        return;
+                    }
                     state.cfg.gather_mode = false;
                     state.cfg.sweep_origin = match state.cfg.sweep_origin {
                         SweepOrigin::Top => SweepOrigin::Center,
@@ -1240,6 +1482,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for GalleryApp {
 fn main() {
     let mut palette = GlassPalette::light();
     let mut cfg = GalleryConfig::default();
+    let runtime_cfg = GlassRuntimeConfig::from_env();
+    cfg.wave_effects_enabled = runtime_cfg.wave_effects_enabled;
+    let mut explicit_wave_flag: Option<bool> = None;
     let mut animate_live = false;
     let mut sweep_step: f32 = 0.012;
     let mut deterministic_sweep_step = false;
@@ -1277,8 +1522,21 @@ fn main() {
                     cfg.anim_t = v.parse().unwrap_or(0.45);
                 }
             }
+            "--wave-effects" => {
+                if let Some(v) = args.next() {
+                    let on = matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    );
+                    explicit_wave_flag = Some(on);
+                    cfg.wave_effects_enabled = on;
+                }
+            }
             "--sweep-origin" => {
                 if let Some(o) = args.next() {
+                    if explicit_wave_flag.is_none() {
+                        cfg.wave_effects_enabled = true;
+                    }
                     let low = o.to_lowercase();
                     if low == "gather" || low == "ripple" {
                         cfg.gather_mode = true;
@@ -1302,7 +1560,7 @@ fn main() {
                         "sunset" | "coral" => SweepPalettePreset::SunsetCoral,
                         "aurora" | "violet" => SweepPalettePreset::AuroraViolet,
                         "emerald" | "mint" => SweepPalettePreset::EmeraldMint,
-                        "candy" => SweepPalettePreset::Candy,
+                        "candy" | "colorful" => SweepPalettePreset::Candy,
                         "mono" => SweepPalettePreset::Mono,
                         _ => SweepPalettePreset::GlacierCyan,
                     };
@@ -1310,11 +1568,17 @@ fn main() {
             }
             "--sweep-progress" => {
                 if let Some(v) = args.next() {
+                    if explicit_wave_flag.is_none() {
+                        cfg.wave_effects_enabled = true;
+                    }
                     cfg.sweep_progress = v.parse().unwrap_or(0.46);
                 }
             }
             "--sweep-step" => {
                 if let Some(v) = args.next() {
+                    if explicit_wave_flag.is_none() {
+                        cfg.wave_effects_enabled = true;
+                    }
                     sweep_step = v.parse().unwrap_or(0.012);
                     deterministic_sweep_step = true;
                 }
@@ -1400,6 +1664,7 @@ fn main() {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: &mut ss,
@@ -1412,6 +1677,7 @@ fn main() {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: sw,
@@ -1425,6 +1691,7 @@ fn main() {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: &mut ts,
@@ -1464,6 +1731,7 @@ fn main() {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: &mut ss,
@@ -1476,6 +1744,7 @@ fn main() {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: sw,
@@ -1489,6 +1758,7 @@ fn main() {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: &mut ts,
@@ -1522,6 +1792,7 @@ fn main() {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: &mut ss,
@@ -1534,6 +1805,7 @@ fn main() {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: sw,
@@ -1547,6 +1819,7 @@ fn main() {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: &mut ts,
@@ -1942,5 +2215,41 @@ mod tests {
         assert_eq!(slot, 0);
         assert!(force_full);
         assert!(busy0.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn phase5_theme_toggle_respects_optional_wave_switch() {
+        let mut app = GalleryApp::new(
+            GlassPalette::light(),
+            GalleryConfig::default(),
+            false,
+            true,
+            0.012,
+            false,
+            false,
+        );
+        // 1. 默认关闭波浪：切换主题瞬间生效、零波浪、零旧帧捕获
+        assert!(!app.cfg.wave_effects_enabled);
+        let (tx, ty) = app.cfg.layout.theme_toggle_rect.center();
+        app.toggle_theme_from([tx, ty], None);
+        assert!(!app.palette.is_light(), "Wave OFF must immediately switch Light -> Dark");
+        assert!(app.pending_theme_turn.is_none());
+        assert!(!app.cfg.theme_turn_sweep.active);
+
+        // 2. 开启波浪后再切主题：保留旧主题 1 帧供捕获 uPrevFrame 并启动 dusk=0.09 + dissolve_prev + particles Theme Turn
+        app.toggle_wave_effects();
+        assert!(app.cfg.wave_effects_enabled);
+        app.toggle_theme_from([tx, ty], None);
+        assert!(!app.palette.is_light(), "Capture frame must keep OLD Dark theme until committed");
+        assert!(app.pending_theme_turn.is_some_and(|p| p.is_light()));
+        let p = app.cfg.theme_turn_sweep.to_params();
+        assert!(p.active && p.wants_capture_prev() && p.wants_dissolve_prev() && p.has_particles());
+
+        // 3. 若在 Theme Turn 期间关闭波浪：立即停止色波并干净落地目标主题
+        app.toggle_wave_effects();
+        assert!(!app.cfg.wave_effects_enabled);
+        assert!(!app.cfg.theme_turn_sweep.active);
+        assert!(app.pending_theme_turn.is_none());
+        assert!(app.palette.is_light(), "Disabling waves mid-turn must cleanly commit target Light theme");
     }
 }

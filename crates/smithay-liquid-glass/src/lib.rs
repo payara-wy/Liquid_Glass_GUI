@@ -22,7 +22,8 @@ pub use runtime_config::{
 };
 pub use types::{
     GlassDroplet, GlassId, GlassInstance, GlassMaterial, GlassMorphBlob, GlassStyle,
-    SweepWaveParams,
+    SweepWaveParams, SWEEP_FLAG_CAPTURE_PREV, SWEEP_FLAG_DISSOLVE_PREV, SWEEP_FLAG_LIGHT_SURFACE,
+    SWEEP_FLAG_PARTICLES, SWEEP_PALETTE_MASK, SWEEP_PALETTE_SHIFT,
 };
 pub use wave_renderer::WaveSweepRenderer;
 
@@ -48,6 +49,8 @@ pub struct BuiltinShaders {
     pub liquid_glass_frag: Vec<u32>,
     pub wave_sweep_vert: Vec<u32>,
     pub wave_sweep_frag: Vec<u32>,
+    pub wave_particles_vert: Vec<u32>,
+    pub wave_particles_frag: Vec<u32>,
 }
 
 /// 返回内嵌的 SPIR-V 字节码（需在构建环境具备 `glslc` 或 `glslangValidator`）。
@@ -59,12 +62,16 @@ pub fn builtin_shaders() -> Option<BuiltinShaders> {
         const FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/liquid_glass.frag.spv"));
         const WVERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/wave_sweep.vert.spv"));
         const WFRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/wave_sweep.frag.spv"));
+        const PVERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/wave_particles.vert.spv"));
+        const PFRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/wave_particles.frag.spv"));
         Some(BuiltinShaders {
             downsample_13tap_comp: bytes_to_spv_words(COMP).expect("valid compute SPIR-V"),
             liquid_glass_vert: bytes_to_spv_words(VERT).expect("valid vertex SPIR-V"),
             liquid_glass_frag: bytes_to_spv_words(FRAG).expect("valid fragment SPIR-V"),
             wave_sweep_vert: bytes_to_spv_words(WVERT).expect("valid wave vert SPIR-V"),
             wave_sweep_frag: bytes_to_spv_words(WFRAG).expect("valid wave frag SPIR-V"),
+            wave_particles_vert: bytes_to_spv_words(PVERT).expect("valid wave particles vert SPIR-V"),
+            wave_particles_frag: bytes_to_spv_words(PFRAG).expect("valid wave particles frag SPIR-V"),
         })
     }
     #[cfg(not(has_compiled_spv))]
@@ -237,5 +244,50 @@ mod tests {
         // 紧贴右下边界不越界
         let (ex0, ey0, ex1, ey1) = propagate_mip_dirty_rect(1430, 890, 1440, 900, 720, 450);
         assert_eq!((ex0, ey0, ex1, ey1), (712, 442, 720, 450));
+    }
+
+    #[test]
+    fn phase3_wave_effects_default_off_and_sweep_flags() {
+        let cfg = GlassRuntimeConfig::default();
+        assert!(!cfg.wave_effects_enabled, "wave_effects_enabled must default to false");
+        let hw = HardwareCapabilities {
+            arch: "x86_64",
+            device_name: "Test GPU".into(),
+            device_type: vk::PhysicalDeviceType::DISCRETE_GPU,
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            pipeline_cache_uuid: [0xAB; 16],
+            is_arm_tbdr: false,
+            is_software_or_vm: false,
+            has_dmabuf: true,
+            has_drm_modifiers: true,
+            is_live_readonly_home: false,
+        };
+        let resolved = cfg.resolve(&hw, vk::Extent2D { width: 1920, height: 1080 });
+        assert!(!resolved.wave_effects_enabled);
+
+        let p = SweepWaveParams::default()
+            .with_light_surface(true)
+            .with_capture_prev(true)
+            .with_dissolve_prev(true)
+            .with_particles(true)
+            .with_palette_id(3);
+        assert!(p.is_light_surface());
+        assert!(p.wants_capture_prev());
+        assert!(p.wants_dissolve_prev());
+        assert!(p.has_particles());
+        assert_eq!(p.palette_id(), 3);
+        let s = p.sanitized();
+        assert_eq!(s.origin_mode, p.origin_mode);
+
+        // 越界 palette_id (15) 消毒后钳制到 5，未知高位被剥离
+        let dirty = SweepWaveParams {
+            origin_mode: 0xFFFF_FFFF,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(dirty.base_origin_mode(), 5);
+        assert_eq!(dirty.palette_id(), 5);
+        assert_eq!(dirty.origin_mode & 0xFFFF_0000, 0);
     }
 }

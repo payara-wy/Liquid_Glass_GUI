@@ -129,6 +129,17 @@ impl GlassSurfaceState {
         }
     }
 
+    pub fn set_last_pending_inner_depth(&self, depth: f32) {
+        let mut guard = self.lock_inner();
+        if let Some(last) = guard.pending.last_mut() {
+            last.style.inner_depth = if depth.is_finite() {
+                depth.clamp(0.0, 0.95)
+            } else {
+                0.0
+            };
+        }
+    }
+
     pub fn set_pending_sweep(&self, sweep: SweepWaveParams) {
         let mut guard = self.lock_inner();
         guard.pending_sweep = sweep;

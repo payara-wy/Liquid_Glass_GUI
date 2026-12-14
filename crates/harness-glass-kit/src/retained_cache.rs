@@ -311,12 +311,14 @@ pub struct RetainedLayerCache {
     width: u32,
     height: u32,
     static_underlay: Option<Pixmap>,
+    static_inner: Option<Pixmap>,
     static_overlay: Option<Pixmap>,
     static_panels: Vec<PendingGlassPanel>,
 
     // --- Layer 2: Dynamic Layer 基准快照（Static + Dynamic） ---
     cached_dynamic_ver: Option<u64>,
     dynamic_underlay: Option<Pixmap>,
+    dynamic_inner: Option<Pixmap>,
     dynamic_overlay: Option<Pixmap>,
     dynamic_panels: Vec<PendingGlassPanel>,
     dynamic_sweep: Option<SweepWaveParams>,
@@ -354,10 +356,12 @@ impl RetainedLayerCache {
             width: 0,
             height: 0,
             static_underlay: None,
+            static_inner: None,
             static_overlay: None,
             static_panels: Vec::with_capacity(64),
             cached_dynamic_ver: None,
             dynamic_underlay: None,
+            dynamic_inner: None,
             dynamic_overlay: None,
             dynamic_panels: Vec::with_capacity(64),
             dynamic_sweep: None,
@@ -421,8 +425,10 @@ impl RetainedLayerCache {
 
     pub fn stats(&self) -> RetainedCacheStats {
         let mem = self.static_underlay.as_ref().map(|p| p.data().len()).unwrap_or(0)
+            + self.static_inner.as_ref().map(|p| p.data().len()).unwrap_or(0)
             + self.static_overlay.as_ref().map(|p| p.data().len()).unwrap_or(0)
             + self.dynamic_underlay.as_ref().map(|p| p.data().len()).unwrap_or(0)
+            + self.dynamic_inner.as_ref().map(|p| p.data().len()).unwrap_or(0)
             + self.dynamic_overlay.as_ref().map(|p| p.data().len()).unwrap_or(0)
             + (self.static_panels.capacity()
                 + self.dynamic_panels.capacity()
@@ -442,12 +448,7 @@ impl RetainedLayerCache {
         }
     }
 
-    /// 正式三层渲染调度入口：`Static Layer` → `Dynamic Layer` → `Transient Layer`。
-    ///
-    /// - 静态层 6 维版本（`Geometry`/`Style`/`Content`/`Font`/`Scale`/`Background`）任一变更均精确失效；
-    /// - 静态层命中且仅动态层变更（如 Sweep/波纹/弹簧动画）：跳过静态层重建，按脏区恢复并更新动态基准层；
-    /// - 静态层与动态层均命中、仅瞬态层变更（如光标/Tooltip/拖拽预览）：跳过静态层与动态层，仅恢复瞬态脏区重绘瞬态层；
-    /// - 当脏区面积达到 `partial_copy_threshold` 时自动切换为连续整帧 `memcpy` + 全屏 damage，避免高占比下分散行拷贝劣化。
+    /// 正式三层渲染调度入口（双位图兼容版：`underlay` + `overlay`）。
     #[allow(clippy::too_many_arguments)]
     pub fn render_three_layers<Ctx, FS, FD, FT>(
         &mut self,
@@ -473,6 +474,124 @@ impl RetainedLayerCache {
             &mut Option<SweepWaveParams>,
         ) -> Vec<RectF>,
         FT: FnOnce(&mut Ctx, &mut Pixmap, &mut Pixmap, &mut Vec<PendingGlassPanel>) -> Vec<RectF>,
+    {
+        self.render_three_layers_core(
+            ctx,
+            static_stamp,
+            dynamic_ver,
+            transient_ver,
+            underlay,
+            None,
+            overlay,
+            panels,
+            sweep,
+            |c, u, _in_opt, o, p| build_static(c, u, o, p),
+            |c, u, _in_opt, o, p, sw| build_dynamic(c, u, o, p, sw),
+            |c, u, _in_opt, o, p| build_transient(c, u, o, p),
+        )
+    }
+
+    /// 正式三层渲染调度入口（三位图「玻璃夹层」版：`underlay` + `inner` + `overlay`）：
+    /// - 同步维护 `static_inner` 与 `dynamic_inner` 快照，支持 6 维精确失效、局部脏区恢复、HiDPI 物理缩放与 OOM 优雅降级。
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_three_layers_with_inner<Ctx, FS, FD, FT>(
+        &mut self,
+        ctx: &mut Ctx,
+        static_stamp: StaticVersionStamp,
+        dynamic_ver: u64,
+        transient_ver: u64,
+        underlay: &mut Pixmap,
+        inner: &mut Pixmap,
+        overlay: &mut Pixmap,
+        panels: &mut Vec<PendingGlassPanel>,
+        sweep: &mut Option<SweepWaveParams>,
+        build_static: FS,
+        build_dynamic: FD,
+        build_transient: FT,
+    ) -> ThreeLayerFrameResult
+    where
+        FS: FnOnce(&mut Ctx, &mut Pixmap, &mut Pixmap, &mut Pixmap, &mut Vec<PendingGlassPanel>),
+        FD: FnOnce(
+            &mut Ctx,
+            &mut Pixmap,
+            &mut Pixmap,
+            &mut Pixmap,
+            &mut Vec<PendingGlassPanel>,
+            &mut Option<SweepWaveParams>,
+        ) -> Vec<RectF>,
+        FT: FnOnce(
+            &mut Ctx,
+            &mut Pixmap,
+            &mut Pixmap,
+            &mut Pixmap,
+            &mut Vec<PendingGlassPanel>,
+        ) -> Vec<RectF>,
+    {
+        self.render_three_layers_core(
+            ctx,
+            static_stamp,
+            dynamic_ver,
+            transient_ver,
+            underlay,
+            Some(inner),
+            overlay,
+            panels,
+            sweep,
+            |c, u, in_opt, o, p| {
+                if let Some(in_px) = in_opt {
+                    build_static(c, u, in_px, o, p);
+                }
+            },
+            |c, u, in_opt, o, p, sw| match in_opt {
+                Some(in_px) => build_dynamic(c, u, in_px, o, p, sw),
+                None => Vec::new(),
+            },
+            |c, u, in_opt, o, p| match in_opt {
+                Some(in_px) => build_transient(c, u, in_px, o, p),
+                None => Vec::new(),
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_three_layers_core<Ctx, FS, FD, FT>(
+        &mut self,
+        ctx: &mut Ctx,
+        static_stamp: StaticVersionStamp,
+        dynamic_ver: u64,
+        transient_ver: u64,
+        underlay: &mut Pixmap,
+        mut inner: Option<&mut Pixmap>,
+        overlay: &mut Pixmap,
+        panels: &mut Vec<PendingGlassPanel>,
+        sweep: &mut Option<SweepWaveParams>,
+        build_static: FS,
+        build_dynamic: FD,
+        build_transient: FT,
+    ) -> ThreeLayerFrameResult
+    where
+        FS: FnOnce(
+            &mut Ctx,
+            &mut Pixmap,
+            Option<&mut Pixmap>,
+            &mut Pixmap,
+            &mut Vec<PendingGlassPanel>,
+        ),
+        FD: FnOnce(
+            &mut Ctx,
+            &mut Pixmap,
+            Option<&mut Pixmap>,
+            &mut Pixmap,
+            &mut Vec<PendingGlassPanel>,
+            &mut Option<SweepWaveParams>,
+        ) -> Vec<RectF>,
+        FT: FnOnce(
+            &mut Ctx,
+            &mut Pixmap,
+            Option<&mut Pixmap>,
+            &mut Pixmap,
+            &mut Vec<PendingGlassPanel>,
+        ) -> Vec<RectF>,
     {
         let w = underlay.width();
         let h = underlay.height();
@@ -504,9 +623,15 @@ impl RetainedLayerCache {
                 h,
             )
         };
+        let use_inner = inner.is_some();
+        let dims_consistent = overlay.width() == w
+            && overlay.height() == h
+            && inner
+                .as_deref()
+                .is_none_or(|p| p.width() == w && p.height() == h);
 
-        // 禁用缓存模式：三层按顺序从零全屏重建（用于位精确对照与低内存回退）
-        if !self.enabled {
+        // 禁用缓存或调用方传入了不一致尺寸位图：三层按顺序从零全屏重建（绝不触发 copy_from_slice Panic）
+        if !self.enabled || !dims_consistent {
             self.static_misses += 1;
             self.dynamic_misses += 1;
             self.transient_updates += 1;
@@ -517,13 +642,16 @@ impl RetainedLayerCache {
             self.last_damage_area_pct = 100.0;
 
             underlay.data_mut().fill(0);
+            if let Some(ref mut ipx) = inner {
+                ipx.data_mut().fill(0);
+            }
             overlay.data_mut().fill(0);
             panels.clear();
             *sweep = None;
 
-            build_static(ctx, underlay, overlay, panels);
-            let _ = build_dynamic(ctx, underlay, overlay, panels, sweep);
-            let _ = build_transient(ctx, underlay, overlay, panels);
+            build_static(ctx, underlay, inner.as_deref_mut(), overlay, panels);
+            let _ = build_dynamic(ctx, underlay, inner.as_deref_mut(), overlay, panels, sweep);
+            let _ = build_transient(ctx, underlay, inner.as_deref_mut(), overlay, panels);
 
             return ThreeLayerFrameResult {
                 static_hit: false,
@@ -541,13 +669,23 @@ impl RetainedLayerCache {
             Some(prev) => static_stamp.diff_against(&prev),
             None => InvalidationMask::STATIC_ALL,
         };
+        let inner_cache_ready = !use_inner
+            || (self
+                .static_inner
+                .as_ref()
+                .is_some_and(|p| p.width() == w && p.height() == h)
+                && self
+                    .dynamic_inner
+                    .as_ref()
+                    .is_some_and(|p| p.width() == w && p.height() == h));
         let static_hit = static_diff.is_empty()
             && self.width == w
             && self.height == h
             && self.static_underlay.is_some()
             && self.static_overlay.is_some()
             && self.dynamic_underlay.is_some()
-            && self.dynamic_overlay.is_some();
+            && self.dynamic_overlay.is_some()
+            && inner_cache_ready;
 
         let dynamic_changed = !static_hit || self.cached_dynamic_ver != Some(dynamic_ver);
         let transient_changed =
@@ -598,84 +736,137 @@ impl RetainedLayerCache {
                 self.dynamic_underlay = Pixmap::new(w, h);
                 self.dynamic_overlay = Pixmap::new(w, h);
             }
-
-            if let (Some(su), Some(so), Some(du), Some(do_)) = (
-                self.static_underlay.as_mut(),
-                self.static_overlay.as_mut(),
-                self.dynamic_underlay.as_mut(),
-                self.dynamic_overlay.as_mut(),
-            ) {
-                // 1. Static Layer
-                su.data_mut().fill(0);
-                so.data_mut().fill(0);
-                self.static_panels.clear();
-                build_static(ctx, su, so, &mut self.static_panels);
-
-                // 2. Dynamic Layer（在 Static 快照之上构建 Static+Dynamic 基准）
-                du.data_mut().copy_from_slice(su.data());
-                do_.data_mut().copy_from_slice(so.data());
-                self.dynamic_panels.clear();
-                self.dynamic_panels.extend_from_slice(&self.static_panels);
-                self.dynamic_sweep = None;
-                let dyn_raw =
-                    build_dynamic(ctx, du, do_, &mut self.dynamic_panels, &mut self.dynamic_sweep);
-                let cur_dyn: Vec<PhysicalRect> = dyn_raw.iter().filter_map(|&r| to_phys(r)).collect();
-
-                // 3. Transient Layer（拷贝基准至输出缓冲并叠加瞬态层）
-                underlay.data_mut().copy_from_slice(du.data());
-                overlay.data_mut().copy_from_slice(do_.data());
-                panels.clear();
-                panels.extend_from_slice(&self.dynamic_panels);
-                *sweep = self.dynamic_sweep;
-                let trans_raw = build_transient(ctx, underlay, overlay, panels);
-                let cur_trans: Vec<PhysicalRect> =
-                    trans_raw.iter().filter_map(|&r| to_phys(r)).collect();
-
-                self.final_panels.clear();
-                self.final_panels.extend_from_slice(panels);
-                self.cached_static = Some(static_stamp);
-                self.cached_dynamic_ver = Some(dynamic_ver);
-                self.cached_transient_ver = Some(transient_ver);
-                self.width = w;
-                self.height = h;
-                self.prev_dynamic_rects = merge_or_dedup_rects(&cur_dyn);
-                self.prev_transient_rects = merge_or_dedup_rects(&cur_trans);
-                self.last_damage_area_pct = 100.0;
-
-                return ThreeLayerFrameResult {
-                    static_hit: false,
-                    dynamic_hit: false,
-                    transient_hit: false,
-                    invalidation,
-                    used_full_frame_fallback: true,
-                    damage_rects: vec![full_rect],
-                    damage_area_pct: 100.0,
-                };
-            } else {
-                // 缓存位图分配失败（如极低内存 OOM）时清理半残状态并优雅降级为直绘路径，绝不触发 unreachable! Panic
-                self.invalidate();
-                self.static_underlay = None;
-                self.static_overlay = None;
-                self.dynamic_underlay = None;
-                self.dynamic_overlay = None;
-                underlay.data_mut().fill(0);
-                overlay.data_mut().fill(0);
-                panels.clear();
-                *sweep = None;
-                build_static(ctx, underlay, overlay, panels);
-                let _ = build_dynamic(ctx, underlay, overlay, panels, sweep);
-                let _ = build_transient(ctx, underlay, overlay, panels);
-                self.last_damage_area_pct = 100.0;
-                return ThreeLayerFrameResult {
-                    static_hit: false,
-                    dynamic_hit: false,
-                    transient_hit: false,
-                    invalidation,
-                    used_full_frame_fallback: true,
-                    damage_rects: vec![full_rect],
-                    damage_area_pct: 100.0,
-                };
+            if use_inner {
+                let need_inner_alloc = self
+                    .static_inner
+                    .as_ref()
+                    .map(|p| p.width() != w || p.height() != h)
+                    .unwrap_or(true)
+                    || self
+                        .dynamic_inner
+                        .as_ref()
+                        .map(|p| p.width() != w || p.height() != h)
+                        .unwrap_or(true);
+                if need_inner_alloc {
+                    self.static_inner = Pixmap::new(w, h);
+                    self.dynamic_inner = Pixmap::new(w, h);
+                }
             }
+
+            let inner_alloc_ok =
+                !use_inner || (self.static_inner.is_some() && self.dynamic_inner.is_some());
+            if inner_alloc_ok {
+                if let (Some(su), Some(so), Some(du), Some(do_)) = (
+                    self.static_underlay.as_mut(),
+                    self.static_overlay.as_mut(),
+                    self.dynamic_underlay.as_mut(),
+                    self.dynamic_overlay.as_mut(),
+                ) {
+                    let mut si_opt = if use_inner {
+                        self.static_inner.as_mut()
+                    } else {
+                        None
+                    };
+                    let mut di_opt = if use_inner {
+                        self.dynamic_inner.as_mut()
+                    } else {
+                        None
+                    };
+
+                    // 1. Static Layer
+                    su.data_mut().fill(0);
+                    if let Some(ref mut si) = si_opt {
+                        si.data_mut().fill(0);
+                    }
+                    so.data_mut().fill(0);
+                    self.static_panels.clear();
+                    build_static(ctx, su, si_opt.as_deref_mut(), so, &mut self.static_panels);
+
+                    // 2. Dynamic Layer（在 Static 快照之上构建 Static+Dynamic 基准）
+                    du.data_mut().copy_from_slice(su.data());
+                    if let (Some(di), Some(si)) = (di_opt.as_deref_mut(), si_opt.as_deref()) {
+                        di.data_mut().copy_from_slice(si.data());
+                    }
+                    do_.data_mut().copy_from_slice(so.data());
+                    self.dynamic_panels.clear();
+                    self.dynamic_panels.extend_from_slice(&self.static_panels);
+                    self.dynamic_sweep = None;
+                    let dyn_raw = build_dynamic(
+                        ctx,
+                        du,
+                        di_opt.as_deref_mut(),
+                        do_,
+                        &mut self.dynamic_panels,
+                        &mut self.dynamic_sweep,
+                    );
+                    let cur_dyn: Vec<PhysicalRect> =
+                        dyn_raw.iter().filter_map(|&r| to_phys(r)).collect();
+
+                    // 3. Transient Layer（拷贝基准至输出缓冲并叠加瞬态层）
+                    underlay.data_mut().copy_from_slice(du.data());
+                    if let (Some(ipx), Some(di)) = (inner.as_deref_mut(), di_opt.as_deref()) {
+                        ipx.data_mut().copy_from_slice(di.data());
+                    }
+                    overlay.data_mut().copy_from_slice(do_.data());
+                    panels.clear();
+                    panels.extend_from_slice(&self.dynamic_panels);
+                    *sweep = self.dynamic_sweep;
+                    let trans_raw =
+                        build_transient(ctx, underlay, inner.as_deref_mut(), overlay, panels);
+                    let cur_trans: Vec<PhysicalRect> =
+                        trans_raw.iter().filter_map(|&r| to_phys(r)).collect();
+
+                    self.final_panels.clear();
+                    self.final_panels.extend_from_slice(panels);
+                    self.cached_static = Some(static_stamp);
+                    self.cached_dynamic_ver = Some(dynamic_ver);
+                    self.cached_transient_ver = Some(transient_ver);
+                    self.width = w;
+                    self.height = h;
+                    self.prev_dynamic_rects = merge_or_dedup_rects(&cur_dyn);
+                    self.prev_transient_rects = merge_or_dedup_rects(&cur_trans);
+                    self.last_damage_area_pct = 100.0;
+
+                    return ThreeLayerFrameResult {
+                        static_hit: false,
+                        dynamic_hit: false,
+                        transient_hit: false,
+                        invalidation,
+                        used_full_frame_fallback: true,
+                        damage_rects: vec![full_rect],
+                        damage_area_pct: 100.0,
+                    };
+                }
+            }
+
+            // 缓存位图分配失败（如极低内存 OOM）时清理半残状态并优雅降级为直绘路径，绝不触发 unreachable! Panic
+            self.invalidate();
+            self.static_underlay = None;
+            self.static_inner = None;
+            self.static_overlay = None;
+            self.dynamic_underlay = None;
+            self.dynamic_inner = None;
+            self.dynamic_overlay = None;
+            underlay.data_mut().fill(0);
+            if let Some(ref mut ipx) = inner {
+                ipx.data_mut().fill(0);
+            }
+            overlay.data_mut().fill(0);
+            panels.clear();
+            *sweep = None;
+            build_static(ctx, underlay, inner.as_deref_mut(), overlay, panels);
+            let _ = build_dynamic(ctx, underlay, inner.as_deref_mut(), overlay, panels, sweep);
+            let _ = build_transient(ctx, underlay, inner.as_deref_mut(), overlay, panels);
+            self.last_damage_area_pct = 100.0;
+            return ThreeLayerFrameResult {
+                static_hit: false,
+                dynamic_hit: false,
+                transient_hit: false,
+                invalidation,
+                used_full_frame_fallback: true,
+                damage_rects: vec![full_rect],
+                damage_area_pct: 100.0,
+            };
         }
 
         // 路径 B：Static Layer 命中，Dynamic Layer 变更（Sweep / 波纹 / 滚动 / 弹簧动画）
@@ -685,6 +876,8 @@ impl RetainedLayerCache {
             self.transient_updates += 1;
 
             let mut used_full_fallback = false;
+            let inner_ok =
+                !use_inner || (self.static_inner.is_some() && self.dynamic_inner.is_some());
             let (Some(su), Some(so), Some(du), Some(do_)) = (
                 self.static_underlay.as_ref(),
                 self.static_overlay.as_ref(),
@@ -693,12 +886,15 @@ impl RetainedLayerCache {
             ) else {
                 self.invalidate();
                 underlay.data_mut().fill(0);
+                if let Some(ref mut ipx) = inner {
+                    ipx.data_mut().fill(0);
+                }
                 overlay.data_mut().fill(0);
                 panels.clear();
                 *sweep = None;
-                build_static(ctx, underlay, overlay, panels);
-                let _ = build_dynamic(ctx, underlay, overlay, panels, sweep);
-                let _ = build_transient(ctx, underlay, overlay, panels);
+                build_static(ctx, underlay, inner.as_deref_mut(), overlay, panels);
+                let _ = build_dynamic(ctx, underlay, inner.as_deref_mut(), overlay, panels, sweep);
+                let _ = build_transient(ctx, underlay, inner.as_deref_mut(), overlay, panels);
                 self.last_damage_area_pct = 100.0;
                 return ThreeLayerFrameResult {
                     static_hit: false,
@@ -710,16 +906,55 @@ impl RetainedLayerCache {
                     damage_area_pct: 100.0,
                 };
             };
+            if !inner_ok {
+                self.invalidate();
+                underlay.data_mut().fill(0);
+                if let Some(ref mut ipx) = inner {
+                    ipx.data_mut().fill(0);
+                }
+                overlay.data_mut().fill(0);
+                panels.clear();
+                *sweep = None;
+                build_static(ctx, underlay, inner.as_deref_mut(), overlay, panels);
+                let _ = build_dynamic(ctx, underlay, inner.as_deref_mut(), overlay, panels, sweep);
+                let _ = build_transient(ctx, underlay, inner.as_deref_mut(), overlay, panels);
+                self.last_damage_area_pct = 100.0;
+                return ThreeLayerFrameResult {
+                    static_hit: false,
+                    dynamic_hit: false,
+                    transient_hit: false,
+                    invalidation,
+                    used_full_frame_fallback: true,
+                    damage_rects: vec![full_rect],
+                    damage_area_pct: 100.0,
+                };
+            }
+            let si_opt = if use_inner {
+                self.static_inner.as_ref()
+            } else {
+                None
+            };
+            let mut di_opt = if use_inner {
+                self.dynamic_inner.as_mut()
+            } else {
+                None
+            };
 
             // 1. 按上一帧动态脏区从 Static 快照恢复 Dynamic 基准
             let prev_dyn_ratio = rect_list_area(&self.prev_dynamic_rects) / total_px;
             if prev_dyn_ratio >= self.partial_copy_threshold as f64 {
                 du.data_mut().copy_from_slice(su.data());
+                if let (Some(di), Some(si)) = (di_opt.as_deref_mut(), si_opt) {
+                    di.data_mut().copy_from_slice(si.data());
+                }
                 do_.data_mut().copy_from_slice(so.data());
                 used_full_fallback = true;
             } else {
                 for &r in &self.prev_dynamic_rects {
                     copy_pixmap_subrect(du, su, r);
+                    if let (Some(di), Some(si)) = (di_opt.as_deref_mut(), si_opt) {
+                        copy_pixmap_subrect(di, si, r);
+                    }
                     copy_pixmap_subrect(do_, so, r);
                 }
             }
@@ -728,8 +963,14 @@ impl RetainedLayerCache {
             self.dynamic_panels.clear();
             self.dynamic_panels.extend_from_slice(&self.static_panels);
             self.dynamic_sweep = None;
-            let dyn_raw =
-                build_dynamic(ctx, du, do_, &mut self.dynamic_panels, &mut self.dynamic_sweep);
+            let dyn_raw = build_dynamic(
+                ctx,
+                du,
+                di_opt.as_deref_mut(),
+                do_,
+                &mut self.dynamic_panels,
+                &mut self.dynamic_sweep,
+            );
             let cur_dyn = merge_or_dedup_rects(
                 &dyn_raw.iter().filter_map(|&r| to_phys(r)).collect::<Vec<_>>(),
             );
@@ -746,11 +987,17 @@ impl RetainedLayerCache {
 
             if sync_ratio >= self.partial_copy_threshold as f64 {
                 underlay.data_mut().copy_from_slice(du.data());
+                if let (Some(ipx), Some(di)) = (inner.as_deref_mut(), di_opt.as_deref()) {
+                    ipx.data_mut().copy_from_slice(di.data());
+                }
                 overlay.data_mut().copy_from_slice(do_.data());
                 used_full_fallback = true;
             } else {
                 for &r in &sync_merged {
                     copy_pixmap_subrect(underlay, du, r);
+                    if let (Some(ipx), Some(di)) = (inner.as_deref_mut(), di_opt.as_deref()) {
+                        copy_pixmap_subrect(ipx, di, r);
+                    }
                     copy_pixmap_subrect(overlay, do_, r);
                 }
             }
@@ -759,7 +1006,8 @@ impl RetainedLayerCache {
             panels.clear();
             panels.extend_from_slice(&self.dynamic_panels);
             *sweep = self.dynamic_sweep;
-            let trans_raw = build_transient(ctx, underlay, overlay, panels);
+            let trans_raw =
+                build_transient(ctx, underlay, inner.as_deref_mut(), overlay, panels);
             let cur_trans = merge_or_dedup_rects(
                 &trans_raw
                     .iter()
@@ -808,18 +1056,22 @@ impl RetainedLayerCache {
         self.dynamic_hits += 1;
         self.transient_updates += 1;
 
+        let inner_ok = !use_inner || self.dynamic_inner.is_some();
         let (Some(du), Some(do_)) = (
             self.dynamic_underlay.as_ref(),
             self.dynamic_overlay.as_ref(),
         ) else {
             self.invalidate();
             underlay.data_mut().fill(0);
+            if let Some(ref mut ipx) = inner {
+                ipx.data_mut().fill(0);
+            }
             overlay.data_mut().fill(0);
             panels.clear();
             *sweep = None;
-            build_static(ctx, underlay, overlay, panels);
-            let _ = build_dynamic(ctx, underlay, overlay, panels, sweep);
-            let _ = build_transient(ctx, underlay, overlay, panels);
+            build_static(ctx, underlay, inner.as_deref_mut(), overlay, panels);
+            let _ = build_dynamic(ctx, underlay, inner.as_deref_mut(), overlay, panels, sweep);
+            let _ = build_transient(ctx, underlay, inner.as_deref_mut(), overlay, panels);
             self.last_damage_area_pct = 100.0;
             return ThreeLayerFrameResult {
                 static_hit: false,
@@ -831,16 +1083,50 @@ impl RetainedLayerCache {
                 damage_area_pct: 100.0,
             };
         };
+        if !inner_ok {
+            self.invalidate();
+            underlay.data_mut().fill(0);
+            if let Some(ref mut ipx) = inner {
+                ipx.data_mut().fill(0);
+            }
+            overlay.data_mut().fill(0);
+            panels.clear();
+            *sweep = None;
+            build_static(ctx, underlay, inner.as_deref_mut(), overlay, panels);
+            let _ = build_dynamic(ctx, underlay, inner.as_deref_mut(), overlay, panels, sweep);
+            let _ = build_transient(ctx, underlay, inner.as_deref_mut(), overlay, panels);
+            self.last_damage_area_pct = 100.0;
+            return ThreeLayerFrameResult {
+                static_hit: false,
+                dynamic_hit: false,
+                transient_hit: false,
+                invalidation,
+                used_full_frame_fallback: true,
+                damage_rects: vec![full_rect],
+                damage_area_pct: 100.0,
+            };
+        }
+        let di_opt = if use_inner {
+            self.dynamic_inner.as_ref()
+        } else {
+            None
+        };
 
         let mut used_full_fallback = false;
         let prev_trans_ratio = rect_list_area(&self.prev_transient_rects) / total_px;
         if prev_trans_ratio >= self.partial_copy_threshold as f64 {
             underlay.data_mut().copy_from_slice(du.data());
+            if let (Some(ipx), Some(di)) = (inner.as_deref_mut(), di_opt) {
+                ipx.data_mut().copy_from_slice(di.data());
+            }
             overlay.data_mut().copy_from_slice(do_.data());
             used_full_fallback = true;
         } else {
             for &r in &self.prev_transient_rects {
                 copy_pixmap_subrect(underlay, du, r);
+                if let (Some(ipx), Some(di)) = (inner.as_deref_mut(), di_opt) {
+                    copy_pixmap_subrect(ipx, di, r);
+                }
                 copy_pixmap_subrect(overlay, do_, r);
             }
         }
@@ -848,7 +1134,7 @@ impl RetainedLayerCache {
         panels.clear();
         panels.extend_from_slice(&self.dynamic_panels);
         *sweep = self.dynamic_sweep;
-        let trans_raw = build_transient(ctx, underlay, overlay, panels);
+        let trans_raw = build_transient(ctx, underlay, inner, overlay, panels);
         let cur_trans = merge_or_dedup_rects(
             &trans_raw
                 .iter()

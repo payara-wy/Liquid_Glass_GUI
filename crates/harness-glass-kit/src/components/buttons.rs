@@ -10,7 +10,9 @@ use tiny_skia::Color;
 
 use crate::canvas::{IconKind, KitPainter};
 use crate::physics::{
-    lerp, rubber_band_pull, smoothstep, GlassTempo, Spring1D, WobbleSpring, PRESS_SPRING,
+    cohesion_constants, cohesion_coupling, cohesion_cross_light_factor, lerp, light_constants,
+    rubber_band_pull, smoothstep, DropletSpring, GlassGlowState, GlassTempo, PressLightState,
+    PullState, Spring1D, WobbleSpring, PRESS_SPRING,
 };
 use crate::theme::{
     contrast_ink_for_rgb, rgba_from_rgb, ControlSize, GlassFrameBuilder, IconPosition,
@@ -44,6 +46,10 @@ pub struct GlassButton {
     pub pressed: bool,
     pub hover_wobble: WobbleSpring,
     pub press_spring: Spring1D,
+    /// 独立非对称按压内光弹簧（`rise=0.24s/bounce=0.20` 快升过冲 → `fade=0.42s/zeta=1.0` 慢落熄灭）
+    pub press_light: PressLightState,
+    /// 有状态重量橡皮筋控制器（`0.18+0.0005*L` 跟随延迟 + `1/sqrt(s)` 面积守恒拉伸 + `0.5s/0.42` 过冲回弹）
+    pub pull_state: PullState,
     pub drag_delta: (f32, f32),
     pub press_local: (f32, f32),
 }
@@ -67,6 +73,8 @@ impl GlassButton {
             pressed: false,
             hover_wobble: WobbleSpring::new(),
             press_spring: Spring1D::new(0.0, PRESS_SPRING),
+            press_light: PressLightState::new(),
+            pull_state: PullState::new(),
             drag_delta: (0.0, 0.0),
             press_local: (0.0, 0.0),
         }
@@ -88,6 +96,8 @@ impl GlassButton {
             pressed: false,
             hover_wobble: WobbleSpring::new(),
             press_spring: Spring1D::new(0.0, PRESS_SPRING),
+            press_light: PressLightState::new(),
+            pull_state: PullState::new(),
             drag_delta: (0.0, 0.0),
             press_local: (0.0, 0.0),
         }
@@ -139,25 +149,60 @@ impl GlassButton {
         }
         self.pressed = pressed;
         self.press_spring.set_target(if pressed { 1.0 } else { 0.0 });
-        if let Some((px, py)) = pointer_xy {
-            let (cx, cy) = self.rect.center();
-            self.press_local = (px - cx, py - cy);
-        }
-        if !pressed {
+        if pressed {
+            if let Some((px, py)) = pointer_xy {
+                let (cx, cy) = self.rect.center();
+                self.press_local = (px - cx, py - cy);
+            }
+            // 按压瞬间锁死落点坐标，不随后续拖拽飘走（对齐 engine.ts LIGHT）
+            self.press_light
+                .press_at(self.press_local.0, self.press_local.1);
+            if self.pull {
+                self.pull_state.held = true;
+            }
+        } else {
+            self.press_light.release();
             self.drag_delta = (0.0, 0.0);
+            self.pull_state.held = false;
         }
     }
 
     pub fn set_drag_delta(&mut self, dx: f32, dy: f32) {
         if self.pull && !self.disabled {
             self.drag_delta = (dx, dy);
+            if self.pressed {
+                self.pull_state.held = true;
+            }
+        }
+    }
+
+    /// 静态演示瞬间拉至目标位移（供确定性首帧截帧使用）
+    pub fn snap_drag_delta(&mut self, dx: f32, dy: f32) {
+        if self.pull && !self.disabled {
+            self.drag_delta = (dx, dy);
+            self.pull_state.snap_pull(dx, dy, self.rect.w, self.rect.h);
         }
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
         let a = self.hover_wobble.step(dt);
         let b = self.press_spring.step(dt);
-        a || b
+        let c = self.press_light.step(dt);
+        let held_pull = self.pull && !self.disabled && (self.pressed || self.pull_state.held);
+        let d = if held_pull || self.pull_state.is_active() {
+            self.pull_state.step_pull_with_origin(
+                held_pull,
+                self.drag_delta.0,
+                self.drag_delta.1,
+                (self.rect.x, self.rect.y),
+                self.rect.w,
+                self.rect.h,
+                dt,
+            )
+        } else {
+            false
+        };
+        a || b || c || d
     }
 
     pub fn current_rect_and_style(&self, light_mode: bool) -> (RectF, GlassStyle) {
@@ -166,19 +211,39 @@ impl GlassButton {
         } else {
             self.press_spring.value.clamp(0.0, 1.0)
         };
-        // 对齐上游 pull 物理：<= 72px 窄/圆钮从按压点立即跟随，宽按钮待指针越过边缘再跟随，最大 10px
+        // 对齐上游 PULL 物理：优先使用有状态重量跟随 + 松手弹性回弹控制器 PullState；
+        // 若外部静态演示仅设置了 drag_delta 而未步进 step()，则无缝回退到同公式无状态求值
         let (ox, oy, pull_sx, pull_sy) = if self.pull && !self.disabled {
-            let max_pull = if self.rect.w <= 72.0 { 12.0 } else { 10.0 };
-            let (eff_dx, eff_dy) = if self.rect.w <= 72.0 {
-                self.drag_delta
+            if self.pull_state.is_active() {
+                (
+                    self.pull_state.x.value,
+                    self.pull_state.y.value,
+                    self.pull_state.stretch_x,
+                    self.pull_state.stretch_y,
+                )
+            } else if self.drag_delta.0.abs() > 1e-4 || self.drag_delta.1.abs() > 1e-4 {
+                use crate::physics::pull_constants;
+                let size = self.rect.w.max(self.rect.h);
+                let small = size <= pull_constants::SMALL_UNTIL;
+                let max_pull = if small {
+                    pull_constants::SMALL_REACH + pull_constants::SMALL_REACH_PER_PX * size
+                } else {
+                    (pull_constants::REACH + pull_constants::REACH_PER_PX * size)
+                        .min(pull_constants::REACH_MAX)
+                };
+                let (eff_dx, eff_dy) = if small {
+                    self.drag_delta
+                } else {
+                    let edge_x = (self.drag_delta.0.abs() - self.rect.w * 0.25).max(0.0)
+                        * self.drag_delta.0.signum();
+                    let edge_y = (self.drag_delta.1.abs() - self.rect.h * 0.25).max(0.0)
+                        * self.drag_delta.1.signum();
+                    (edge_x, edge_y)
+                };
+                rubber_band_pull(eff_dx, eff_dy, max_pull)
             } else {
-                let edge_x = (self.drag_delta.0.abs() - self.rect.w * 0.25).max(0.0)
-                    * self.drag_delta.0.signum();
-                let edge_y = (self.drag_delta.1.abs() - self.rect.h * 0.25).max(0.0)
-                    * self.drag_delta.1.signum();
-                (edge_x, edge_y)
-            };
-            rubber_band_pull(eff_dx, eff_dy, max_pull)
+                (0.0, 0.0, 1.0, 1.0)
+            }
         } else {
             (0.0, 0.0, 1.0, 1.0)
         };
@@ -210,12 +275,20 @@ impl GlassButton {
         }
 
         style.stretch = [pull_sx, pull_sy];
-        if press > 0.01 {
+        // 独立非对称按压内光（rise=0.24s/bounce=0.20, fade=0.42s/zeta=1.0）；
+        // 兼容静态演示中直接 snap(press_spring) 未触碰 press_light 的调用方
+        let light_vec = self.press_light.to_press_light_vec(r.w, r.h);
+        if light_vec[3] > 0.002 {
+            style.press_light = light_vec;
+            style.glow_amount = (0.22 * self.press_light.value()).clamp(0.0, 0.30);
+        } else if press > 0.01 && !self.press_light.held {
+            let span = (light_constants::SIZE * r.w.max(r.h))
+                .clamp(light_constants::SIZE_MIN, light_constants::SIZE_MAX);
             style.press_light = [
                 self.press_local.0,
                 self.press_local.1,
-                r.w.max(r.h) * 0.72,
-                0.38 * press,
+                span,
+                light_constants::STRENGTH * press,
             ];
             style.glow_amount = 0.22 * press;
         }
@@ -223,13 +296,18 @@ impl GlassButton {
     }
 
     pub fn render(&self, frame: &mut GlassFrameBuilder) {
-        let (r, style) = self.current_rect_and_style(frame.palette.is_light());
+        let (r, mut style) = self.current_rect_and_style(frame.palette.is_light());
+        if self.icon.is_some() && frame.has_inner_layer() {
+            style.inner_depth = 0.48;
+        }
         frame.push_glass(r, style);
         self.paint_label(r, frame);
     }
 
-    /// 相邻按钮 Cohesion 融液渲染：当两枚按钮靠近（间距 < 6px）或按压牵拉时共享单个连续液态 SDF 融合桥，
-    /// 并且按压其中一枚时光芒可传导至另一枚。
+    /// 相邻按钮 Cohesion 融液渲染（对齐 `engine.ts:586-626` `COHESION`）：
+    /// - 实时根据两枚按钮经拖拽/悬停/按压后的当前边间距计算液桥耦合度 `joined`；
+    /// - 当间距靠近（或显式传入 `melt_k > 0` 且间距未拉断）时共享连续液态 SDF 融合桥；
+    /// - 按压其中一枚时，本钮保持主按压白光，同时将 `COHESION.light = 0.07` 跨液桥衰减传导至邻居玻璃体。
     pub fn render_cohesion_pair(
         left: &GlassButton,
         right: &GlassButton,
@@ -237,9 +315,42 @@ impl GlassButton {
         frame: &mut GlassFrameBuilder,
     ) {
         let (rl, mut sl) = left.current_rect_and_style(frame.palette.is_light());
-        let (rr, sr) = right.current_rect_and_style(frame.palette.is_light());
+        let (rr, mut sr) = right.current_rect_and_style(frame.palette.is_light());
         let (lcx, lcy) = rl.center();
         let (rcx, rcy) = rr.center();
+
+        // 计算实时水平/垂直边间距：拉近时自动建桥并增厚，拉远超出上限时自然断开为两枚独立玻璃
+        let gap_x = (rr.x - (rl.x + rl.w)).max(rl.x - (rr.x + rr.w)).max(0.0);
+        let gap_y = (rr.y - (rl.y + rl.h)).max(rl.y - (rr.y + rr.h)).max(0.0);
+        let gap = gap_x.hypot(gap_y);
+        let min_h = rl.h.min(rr.h).max(1.0);
+        let (auto_melt, auto_joined) = cohesion_coupling(gap, min_h);
+
+        let effective_reach = (melt_k.max(auto_melt)).max(cohesion_constants::REACH_MAX);
+        let eff_joined = if melt_k > 0.0 {
+            smoothstep(effective_reach * 1.45, effective_reach * 0.45, gap).max(auto_joined)
+        } else {
+            auto_joined
+        };
+        let eff_melt = if melt_k > 0.0 {
+            melt_k * eff_joined
+        } else {
+            auto_melt
+        };
+
+        if eff_melt <= 0.05 {
+            if left.icon.is_some() && frame.has_inner_layer() {
+                sl.inner_depth = 0.48;
+            }
+            if right.icon.is_some() && frame.has_inner_layer() {
+                sr.inner_depth = 0.48;
+            }
+            frame.push_glass(rl, sl);
+            frame.push_glass(rr, sr);
+            left.paint_label(rl, frame);
+            right.paint_label(rr, frame);
+            return;
+        }
 
         sl.blob = GlassMorphBlob {
             dx: rcx - lcx,
@@ -247,18 +358,36 @@ impl GlassButton {
             width: rr.w,
             height: rr.h,
             radius: sr.corner_radius,
-            melt_k: melt_k.max(0.0),
+            melt_k: eff_melt,
             neck_x: (rcx - lcx) * 0.5,
             neck_width: 0.0,
         };
-        // 若右钮被按压，将部分白光跨液桥传导进共享玻璃体
+        // 跨液桥光晕传导（COHESION.light = 0.07 + lightFade = 1.0 衰减）：
+        // 保留被按压一侧主光点，按跨桥衰减叠加另一侧的传导辉光
+        let half_h = min_h * 0.5;
+        let bridge_dist = (gap * 0.5).max(0.0);
+        let cross_k = cohesion_cross_light_factor(bridge_dist, half_h, eff_joined);
         if sr.press_light[3] > sl.press_light[3] {
+            let conducted_glow = sr.glow_amount * (1.0 + cross_k * 2.0);
+            let span = sr.press_light[2].max(
+                ((rcx - lcx).hypot(rcy - lcy) * 0.65 + half_h) * (0.85 + cross_k * 2.0),
+            );
             sl.press_light = [
                 rcx - lcx + sr.press_light[0],
                 rcy - lcy + sr.press_light[1],
-                sr.press_light[2] * 1.2,
-                sr.press_light[3] * 0.85,
+                span,
+                sr.press_light[3],
             ];
+            sl.glow_amount = sl.glow_amount.max(conducted_glow) + sr.press_light[3] * cross_k;
+        } else if sl.press_light[3] > 0.002 {
+            // 左钮被按压：将 COHESION.light 传导进合并体并适当延展光晕半径覆盖液桥对侧
+            sl.press_light[2] = sl.press_light[2].max(
+                ((rcx - lcx).hypot(rcy - lcy) * 0.65 + half_h) * (0.85 + cross_k * 2.0),
+            );
+            sl.glow_amount += sl.press_light[3] * cross_k;
+        }
+        if (left.icon.is_some() || right.icon.is_some()) && frame.has_inner_layer() {
+            sl.inner_depth = 0.48;
         }
         frame.push_glass(rl, sl);
         left.paint_label(rl, frame);
@@ -283,7 +412,7 @@ impl GlassButton {
         if let Some(icon) = self.icon {
             if self.label.is_empty() {
                 let (cx, cy) = r.center();
-                KitPainter::draw_icon(frame.overlay, icon, cx, cy, fs * 1.12, fg);
+                KitPainter::draw_icon(frame.icon_layer(), icon, cx, cy, fs * 1.12, fg);
             } else {
                 let icon_sz = fs * 0.94;
                 let gap = 7.0;
@@ -295,7 +424,7 @@ impl GlassButton {
                 match self.icon_position {
                     IconPosition::Start => {
                         KitPainter::draw_icon(
-                            frame.overlay,
+                            frame.icon_layer(),
                             icon,
                             start_x + icon_sz * 0.5,
                             cy,
@@ -325,7 +454,7 @@ impl GlassButton {
                             fg,
                         );
                         KitPainter::draw_icon(
-                            frame.overlay,
+                            frame.icon_layer(),
                             icon,
                             start_x + tw + gap + icon_sz * 0.5,
                             cy,
@@ -382,6 +511,16 @@ pub struct GlassActionButton {
     /// 模拟演示失败开关（调用 `fail()` 可直接从代码触发）
     pub will_fail: bool,
     pub press_spring: Spring1D,
+    /// 独立非对称按压内光弹簧（rise=0.24s/bounce=0.20 → fade=0.42s/zeta=1.0）
+    pub press_light: PressLightState,
+    /// 独立液滴分离/融回弹簧（`dropletOut (5, 0.72)` / `dropletIn (13, 0.70)`）
+    pub droplet_spring: DropletSpring,
+    /// 成功落定一瞬短促辉光（`GLOW_BRIEF`）
+    pub done_glow: GlassGlowState,
+    /// 按钮橡皮筋牵拉状态
+    pub pull_state: PullState,
+    pub drag_delta: (f32, f32),
+    pub pressed: bool,
 }
 
 impl GlassActionButton {
@@ -405,6 +544,12 @@ impl GlassActionButton {
             reset_after_sec: 0.0,
             will_fail: false,
             press_spring: Spring1D::new(0.0, PRESS_SPRING),
+            press_light: PressLightState::new(),
+            droplet_spring: DropletSpring::new(true),
+            done_glow: GlassGlowState::new(),
+            pull_state: PullState::new(),
+            drag_delta: (0.0, 0.0),
+            pressed: false,
         }
     }
 
@@ -431,11 +576,16 @@ impl GlassActionButton {
     pub fn trigger(&mut self) {
         self.phase = ActionPhase::Melting(0.0);
         self.press_spring.set_target(1.0);
+        self.press_light.press_at(self.rect.w * 0.25, 0.0);
+        self.droplet_spring.set_out(false);
     }
 
     pub fn fail(&mut self) {
         self.phase = ActionPhase::Error { split: 0.0 };
         self.press_spring.set_target(0.0);
+        self.press_light.release();
+        self.droplet_spring.snap(0.0);
+        self.droplet_spring.set_out(true);
     }
 
     /// 对应 `resetKey` 变化：从任意状态平滑裂出液滴返回 Idle
@@ -443,11 +593,34 @@ impl GlassActionButton {
         if !matches!(self.phase, ActionPhase::Idle) {
             self.phase = ActionPhase::Splitting(0.0);
             self.press_spring.set_target(0.0);
+            self.press_light.release();
+            self.droplet_spring.snap(0.0);
+            self.droplet_spring.set_out(true);
         }
     }
 
+    pub fn set_drag_delta(&mut self, pressed: bool, dx: f32, dy: f32) {
+        self.pressed = pressed;
+        self.drag_delta = if pressed { (dx, dy) } else { (0.0, 0.0) };
+        self.pull_state.held = pressed;
+    }
+
     pub fn step(&mut self, dt: f32) -> bool {
-        let mut moving = self.press_spring.step(dt);
+        let mut moving = self.press_spring.step(dt)
+            | self.press_light.step(dt)
+            | self.droplet_spring.step(dt)
+            | self.done_glow.step(dt);
+        if self.pressed || self.pull_state.is_active() {
+            moving |= self.pull_state.step_pull_with_origin(
+                self.pressed,
+                self.drag_delta.0,
+                self.drag_delta.1,
+                (self.rect.x, self.rect.y),
+                self.rect.w,
+                self.rect.h,
+                dt,
+            );
+        }
         match self.phase {
             ActionPhase::Idle => {}
             ActionPhase::Melting(p) => {
@@ -455,6 +628,7 @@ impl GlassActionButton {
                 if next >= 1.0 {
                     self.phase = ActionPhase::Pending(0.0);
                     self.press_spring.set_target(0.0);
+                    self.press_light.release();
                 } else {
                     self.phase = ActionPhase::Melting(next);
                 }
@@ -465,8 +639,11 @@ impl GlassActionButton {
                 if next >= 1.1 {
                     if self.will_fail {
                         self.phase = ActionPhase::Error { split: 0.0 };
+                        self.droplet_spring.snap(0.0);
+                        self.droplet_spring.set_out(true);
                     } else {
                         self.phase = ActionPhase::Done { elapsed: 0.0 };
+                        self.done_glow.trigger_brief();
                     }
                 } else {
                     self.phase = ActionPhase::Pending(next);
@@ -477,6 +654,8 @@ impl GlassActionButton {
                 let next = elapsed + dt;
                 if self.reset_after_sec > 0.0 && next >= self.reset_after_sec {
                     self.phase = ActionPhase::Splitting(0.0);
+                    self.droplet_spring.snap(0.0);
+                    self.droplet_spring.set_out(true);
                     moving = true;
                 } else {
                     self.phase = ActionPhase::Done { elapsed: next };
@@ -486,10 +665,11 @@ impl GlassActionButton {
                 }
             }
             ActionPhase::Error { split } => {
-                if split < 1.0 {
-                    self.phase = ActionPhase::Error {
-                        split: (split + dt * 3.0).min(1.0),
-                    };
+                // 使用 DROPLET_OUT_SPRING (5, 0.72) 缓慢带微超调裂出重试液滴
+                let sp = self.droplet_spring.value().clamp(0.0, 1.08);
+                if split < 1.0 || (sp - 1.0).abs() > 0.01 {
+                    let next = (split + dt * 3.0).min(1.0);
+                    self.phase = ActionPhase::Error { split: next };
                     moving = true;
                 }
             }
@@ -521,34 +701,50 @@ impl GlassActionButton {
 
     pub fn render(&self, frame: &mut GlassFrameBuilder) {
         let light = frame.palette.is_light();
-        let drop_r = self.rect.h * 0.46;
+        let mut base_rect = self.rect;
+        let pull_stretch = if self.pull_state.is_active() {
+            base_rect.x += self.pull_state.x.value;
+            base_rect.y += self.pull_state.y.value;
+            [self.pull_state.stretch_x, self.pull_state.stretch_y]
+        } else {
+            [1.0, 1.0]
+        };
+        let drop_r = base_rect.h * 0.46;
+        let inner_k = if frame.has_inner_layer() { 0.50 } else { 0.0 };
+        let pl = self.press_light.to_press_light_vec(base_rect.w, base_rect.h);
 
         match self.phase {
             ActionPhase::Idle => {
                 let press = self.press_spring.value.clamp(0.0, 1.0);
-                let (mut style, fg) = self.base_style(self.rect.h, press, frame);
-                let dx = self.rect.w * 0.5 + 10.0 + drop_r;
+                let (mut style, fg) = self.base_style(base_rect.h, press, frame);
+                let dx = base_rect.w * 0.5 + 10.0 + drop_r;
                 style.droplets[0] = GlassDroplet {
                     dx,
                     dy: 0.0,
                     radius: drop_r,
                     melt_k: 4.5,
                 };
-                frame.push_glass(self.rect, style);
+                style.stretch = pull_stretch;
+                if pl[3] > 0.002 {
+                    style.press_light = pl;
+                    style.glow_amount = (0.20 * self.press_light.value()).clamp(0.0, 0.28);
+                }
+                style.inner_depth = inner_k;
+                frame.push_glass(base_rect, style);
                 frame.painter.draw_text_centered(
                     frame.overlay,
                     &self.idle_label,
-                    self.rect,
+                    base_rect,
                     14.0,
                     true,
                     fg,
                 );
-                let (cx, cy) = self.rect.center();
-                KitPainter::draw_icon(frame.overlay, self.icon, cx + dx, cy, 15.5, fg);
+                let (cx, cy) = base_rect.center();
+                KitPainter::draw_icon(frame.icon_layer(), self.icon, cx + dx, cy, 15.5, fg);
             }
             ActionPhase::Melting(m) => {
                 let m = m.clamp(0.0, 1.0);
-                let r = self.rect.scaled_from_center(1.0 + 0.04 * m, 1.0 + 0.04 * m);
+                let r = base_rect.scaled_from_center(1.0 + 0.04 * m, 1.0 + 0.04 * m);
                 let (mut style, fg) = self.base_style(r.h, 0.75 * m, frame);
                 let dx = lerp(r.w * 0.5 + 11.0 + drop_r, r.w * 0.5 + 1.0, m);
                 let cur_r = drop_r * lerp(1.0, 0.80, m);
@@ -559,7 +755,13 @@ impl GlassActionButton {
                     radius: cur_r,
                     melt_k,
                 };
-                style.press_light = [r.w * 0.35, 0.0, r.w * 0.65, 0.32 * m];
+                style.stretch = pull_stretch;
+                style.press_light = if pl[3] > 0.002 {
+                    pl
+                } else {
+                    [r.w * 0.35, 0.0, r.w * 0.65, light_constants::STRENGTH * m]
+                };
+                style.inner_depth = inner_k;
                 frame.push_glass(r, style);
                 frame.painter.draw_text_centered(
                     frame.overlay,
@@ -577,33 +779,40 @@ impl GlassActionButton {
                     (fg.blue() * 255.0).round() as u8,
                     icon_a,
                 );
-                KitPainter::draw_icon(frame.overlay, self.icon, cx + dx, cy, 15.0, ic);
+                KitPainter::draw_icon(frame.icon_layer(), self.icon, cx + dx, cy, 15.0, ic);
             }
             ActionPhase::Splitting(s) => {
-                let m = 1.0 - s.clamp(0.0, 1.0);
-                let (mut style, fg) = self.base_style(self.rect.h, 0.25 * m, frame);
-                let dx = lerp(self.rect.w * 0.5 + 10.0 + drop_r, self.rect.w * 0.5, m);
+                let sp = if self.droplet_spring.out {
+                    self.droplet_spring.value().clamp(0.0, 1.08)
+                } else {
+                    s.clamp(0.0, 1.0)
+                };
+                let m = (1.0 - sp).clamp(0.0, 1.0);
+                let (mut style, fg) = self.base_style(base_rect.h, 0.25 * m, frame);
+                let dx = lerp(base_rect.w * 0.5, base_rect.w * 0.5 + 10.0 + drop_r, sp);
                 let melt_k = lerp(4.5, 22.0, (m * std::f32::consts::PI).sin());
                 style.droplets[0] = GlassDroplet {
                     dx,
                     dy: 0.0,
-                    radius: drop_r * lerp(1.0, 0.82, m),
+                    radius: drop_r * lerp(0.82, 1.0, sp.clamp(0.0, 1.0)),
                     melt_k,
                 };
-                frame.push_glass(self.rect, style);
+                style.stretch = pull_stretch;
+                style.inner_depth = inner_k;
+                frame.push_glass(base_rect, style);
                 frame.painter.draw_text_centered(
                     frame.overlay,
                     &self.idle_label,
-                    self.rect,
+                    base_rect,
                     14.0,
                     true,
                     fg,
                 );
-                let (cx, cy) = self.rect.center();
-                KitPainter::draw_icon(frame.overlay, self.icon, cx + dx, cy, 15.0, fg);
+                let (cx, cy) = base_rect.center();
+                KitPainter::draw_icon(frame.icon_layer(), self.icon, cx + dx, cy, 15.0, fg);
             }
             ActionPhase::Pending(t) => {
-                let (mut style, fg) = self.base_style(self.rect.h, 0.15, frame);
+                let (mut style, fg) = self.base_style(base_rect.h, 0.15, frame);
                 if matches!(self.variant, ButtonVariant::Clear { .. }) {
                     style.outline_rgba = if light {
                         [0.0, 0.48, 1.0, 0.30]
@@ -612,15 +821,20 @@ impl GlassActionButton {
                     };
                     style.outline_width_px = 1.0;
                 }
-                frame.push_glass(self.rect, style);
-                let cy = self.rect.y + self.rect.h * 0.5;
-                let spin_x = self.rect.x + 22.0;
+                style.stretch = pull_stretch;
+                if pl[3] > 0.002 {
+                    style.press_light = pl;
+                }
+                style.inner_depth = inner_k;
+                frame.push_glass(base_rect, style);
+                let cy = base_rect.y + base_rect.h * 0.5;
+                let spin_x = base_rect.x + 22.0;
                 let spin_col = match self.variant {
                     ButtonVariant::Clear { .. } => rgba_from_rgb(frame.palette.accent_blue, 240),
                     ButtonVariant::Tinted { .. } => fg,
                 };
                 KitPainter::stroke_arc(
-                    frame.overlay,
+                    frame.icon_layer(),
                     spin_x,
                     cy,
                     6.8,
@@ -633,25 +847,26 @@ impl GlassActionButton {
                     frame.overlay,
                     &self.pending_label,
                     spin_x + 15.0,
-                    self.rect.y + (self.rect.h - 16.5) * 0.5,
-                    self.rect.w - 38.0,
+                    base_rect.y + (base_rect.h - 16.5) * 0.5,
+                    base_rect.w - 38.0,
                     13.8,
                     true,
                     fg,
                 );
             }
             ActionPhase::Done { elapsed } => {
-                // 落定瞬间从中心胀大并注光（0..0.45s），随后回落，同时勾选符号逐笔自绘
+                // 落定瞬间从中心胀大并注光（GLOW_BRIEF + 0..0.45s 轻弹），同时勾选符号逐笔自绘
                 let pop = (1.0 - (elapsed / 0.45).clamp(0.0, 1.0)) * (elapsed * 14.0).sin().max(0.0);
-                let r = self
-                    .rect
-                    .scaled_from_center(1.0 + 0.065 * pop, 1.0 + 0.055 * pop);
+                let r = base_rect.scaled_from_center(1.0 + 0.065 * pop, 1.0 + 0.055 * pop);
                 let rgb = self.success_rgb.unwrap_or(frame.palette.accent_green);
                 let mut style = GlassStyle::crystal_tinted_button(r.h, rgb, pop * 0.6);
-                if pop > 0.02 {
-                    style.press_light = [0.0, 0.0, r.w * 0.72, 0.45 * pop];
-                    style.glow_amount = 0.25 * pop;
+                let glow_k = pop.max(self.done_glow.value);
+                if glow_k > 0.02 {
+                    style.press_light = [0.0, 0.0, r.w * 0.72, light_constants::STRENGTH * glow_k];
+                    style.glow_amount = 0.28 * glow_k;
                 }
+                style.stretch = pull_stretch;
+                style.inner_depth = inner_k;
                 frame.push_glass(r, style);
                 let fg = contrast_ink_for_rgb(rgb, 248);
                 let tw = frame.painter.measure_text_width(&self.done_label, 14.0, true);
@@ -659,7 +874,7 @@ impl GlassActionButton {
                 let sx = r.x + (r.w - total) * 0.5;
                 let cy = r.y + r.h * 0.5;
                 let check_p = smoothstep(0.0, 0.28, elapsed.max(0.28));
-                KitPainter::draw_check_animated(frame.overlay, sx + 8.0, cy, 15.0, check_p, fg);
+                KitPainter::draw_check_animated(frame.icon_layer(), sx + 8.0, cy, 15.0, check_p, fg);
                 frame.painter.draw_text_left(
                     frame.overlay,
                     &self.done_label,
@@ -672,28 +887,41 @@ impl GlassActionButton {
                 );
             }
             ActionPhase::Error { split } => {
-                let s = split.clamp(0.0, 1.0);
+                let s = if self.droplet_spring.out && split < 0.99 {
+                    self.droplet_spring.value().clamp(0.0, 1.08)
+                } else {
+                    split.clamp(0.0, 1.0)
+                };
                 let rgb = frame.palette.accent_red;
-                let mut style = GlassStyle::crystal_tinted_button(self.rect.h, rgb, 0.0);
-                let dx = lerp(self.rect.w * 0.5, self.rect.w * 0.5 + 10.0 + drop_r, s);
+                let mut style = GlassStyle::crystal_tinted_button(base_rect.h, rgb, 0.0);
+                let dx = lerp(base_rect.w * 0.5, base_rect.w * 0.5 + 10.0 + drop_r, s);
                 style.droplets[0] = GlassDroplet {
                     dx,
                     dy: 0.0,
-                    radius: drop_r * lerp(0.8, 1.0, s),
-                    melt_k: lerp(18.0, 4.5, s),
+                    radius: drop_r * lerp(0.8, 1.0, s.clamp(0.0, 1.0)),
+                    melt_k: lerp(18.0, 4.5, s.clamp(0.0, 1.0)),
                 };
-                frame.push_glass(self.rect, style);
+                style.stretch = pull_stretch;
+                style.inner_depth = inner_k;
+                frame.push_glass(base_rect, style);
                 let white = Color::from_rgba8(255, 255, 255, 248);
                 frame.painter.draw_text_centered(
                     frame.overlay,
                     &self.error_label,
-                    self.rect,
+                    base_rect,
                     13.5,
                     true,
                     white,
                 );
-                let (cx, cy) = self.rect.center();
-                KitPainter::draw_icon(frame.overlay, IconKind::RotateCcw, cx + dx, cy, 14.0, white);
+                let (cx, cy) = base_rect.center();
+                KitPainter::draw_icon(
+                    frame.icon_layer(),
+                    IconKind::RotateCcw,
+                    cx + dx,
+                    cy,
+                    14.0,
+                    white,
+                );
             }
         }
     }
@@ -735,6 +963,10 @@ pub struct GlassButtonGroup {
     pub pressed_index: Option<usize>,
     pub hover_wobble: WobbleSpring,
     pub press_spring: Spring1D,
+    pub press_light: PressLightState,
+    pub pull_state: PullState,
+    pub pull: bool,
+    pub drag_delta: (f32, f32),
 }
 
 impl GlassButtonGroup {
@@ -766,6 +998,10 @@ impl GlassButtonGroup {
             pressed_index: None,
             hover_wobble: WobbleSpring::new(),
             press_spring: Spring1D::new(0.0, PRESS_SPRING),
+            press_light: PressLightState::new(),
+            pull_state: PullState::new(),
+            pull: true,
+            drag_delta: (0.0, 0.0),
         }
     }
 
@@ -787,6 +1023,10 @@ impl GlassButtonGroup {
             pressed_index: None,
             hover_wobble: WobbleSpring::new(),
             press_spring: Spring1D::new(0.0, PRESS_SPRING),
+            press_light: PressLightState::new(),
+            pull_state: PullState::new(),
+            pull: true,
+            drag_delta: (0.0, 0.0),
         }
     }
 
@@ -803,13 +1043,52 @@ impl GlassButtonGroup {
     }
 
     pub fn set_pressed_index(&mut self, idx: Option<usize>) {
+        self.set_pressed_index_at(idx, None);
+    }
+
+    pub fn set_pressed_index_at(&mut self, idx: Option<usize>, pointer_xy: Option<(f32, f32)>) {
         self.pressed_index = idx;
         self.press_spring
             .set_target(if idx.is_some() { 1.0 } else { 0.0 });
+        if idx.is_some() {
+            let (cx, cy) = self.rect.center();
+            let (lx, ly) = pointer_xy.map_or((0.0, 0.0), |(px, py)| (px - cx, py - cy));
+            self.press_light.press_at(lx, ly);
+            if self.pull {
+                self.pull_state.held = true;
+            }
+        } else {
+            self.press_light.release();
+            self.drag_delta = (0.0, 0.0);
+            self.pull_state.held = false;
+        }
+    }
+
+    pub fn set_drag_delta(&mut self, dx: f32, dy: f32) {
+        if self.pull {
+            self.drag_delta = (dx, dy);
+            if self.pressed_index.is_some() {
+                self.pull_state.held = true;
+            }
+        }
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
-        let mut moving = self.hover_wobble.step(dt) | self.press_spring.step(dt);
+        let mut moving = self.hover_wobble.step(dt)
+            | self.press_spring.step(dt)
+            | self.press_light.step(dt);
+        let held_pull = self.pull && (self.pressed_index.is_some() || self.pull_state.held);
+        if held_pull || self.pull_state.is_active() {
+            moving |= self.pull_state.step_pull_with_origin(
+                held_pull,
+                self.drag_delta.0,
+                self.drag_delta.1,
+                (self.rect.x, self.rect.y),
+                self.rect.w,
+                self.rect.h,
+                dt,
+            );
+        }
         let speed = 1.0 / self.tempo.reveal_duration();
         for entry in &mut self.entries {
             if let ButtonGroupEntry::Item {
@@ -839,10 +1118,17 @@ impl GlassButtonGroup {
         }
         let press = self.press_spring.value.clamp(0.0, 1.0);
         let swell = 1.0 + 0.03 * press;
-        let r = self.rect.scaled_from_center(
+        let mut r = self.rect.scaled_from_center(
             (self.hover_wobble.x.value * swell).clamp(0.95, 1.09),
             (self.hover_wobble.y.value * swell).clamp(0.95, 1.09),
         );
+        let pull_stretch = if self.pull && self.pull_state.is_active() {
+            r.x += self.pull_state.x.value;
+            r.y += self.pull_state.y.value;
+            [self.pull_state.stretch_x, self.pull_state.stretch_y]
+        } else {
+            [1.0, 1.0]
+        };
 
         let content_entries: Vec<(usize, &ButtonGroupEntry)> = self
             .entries
@@ -929,15 +1215,31 @@ impl GlassButtonGroup {
             style.corner_radius = vr;
             style.corner_radii = [vr; 4];
         }
-        if let Some(pidx) = self.pressed_index.filter(|&i| i < seg_rects.len()) {
+        style.stretch = pull_stretch;
+        let pl = self.press_light.to_press_light_vec(r.w, r.h);
+        if pl[3] > 0.002 {
+            style.press_light = pl;
+            style.glow_amount = (0.20 * self.press_light.value()).clamp(0.0, 0.28);
+        } else if let Some(pidx) = self.pressed_index.filter(|&i| i < seg_rects.len()) {
             let (cx, cy) = r.center();
             let (scx, scy) = seg_rects[pidx].center();
+            let span = (light_constants::SIZE * seg_rects[pidx].w.max(seg_rects[pidx].h))
+                .clamp(light_constants::SIZE_MIN, light_constants::SIZE_MAX);
             style.press_light = [
                 scx - cx,
                 scy - cy,
-                seg_rects[pidx].w.max(seg_rects[pidx].h) * 0.95,
-                0.46 * press.max(0.6),
+                span,
+                light_constants::STRENGTH * press.max(0.6),
             ];
+        }
+        let has_any_icon = self.entries.iter().any(|e| match e {
+            ButtonGroupEntry::Item { icon, .. } | ButtonGroupEntry::Text { icon, .. } => {
+                icon.is_some()
+            }
+            ButtonGroupEntry::Separator => false,
+        });
+        if has_any_icon && frame.has_inner_layer() {
+            style.inner_depth = 0.46;
         }
         frame.push_glass(r, style);
 
@@ -1043,7 +1345,7 @@ impl GlassButtonGroup {
         match (icon, show_text) {
             (Some(ic), false) => {
                 let (cx, cy) = seg.center();
-                KitPainter::draw_icon(frame.overlay, ic, cx, cy, 15.0, fg);
+                KitPainter::draw_icon(frame.icon_layer(), ic, cx, cy, 15.0, fg);
             }
             (Some(ic), true) => {
                 let tw = frame.painter.measure_text_width(label, fs, true) * label_vis;
@@ -1051,7 +1353,7 @@ impl GlassButtonGroup {
                 let total = 14.5 + gap + tw;
                 let lx = seg.x + (seg.w - total) * 0.5;
                 let cy = seg.y + seg.h * 0.5;
-                KitPainter::draw_icon(frame.overlay, ic, lx + 7.2, cy, 14.2, fg);
+                KitPainter::draw_icon(frame.icon_layer(), ic, lx + 7.2, cy, 14.2, fg);
                 let text_col = Color::from_rgba8(
                     (fg.red() * 255.0).round() as u8,
                     (fg.green() * 255.0).round() as u8,

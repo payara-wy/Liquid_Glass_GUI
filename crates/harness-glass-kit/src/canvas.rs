@@ -1608,7 +1608,7 @@ impl KitPainter {
         let ox = ((center_x - tw * 0.5) * s).round() as i32;
         let phys_center_y = center_y * s;
         let line_cy = (font_size * s) * 0.59;
-        let sy = scale_y.clamp(0.35, 1.0);
+        let sy = scale_y.clamp(0.35, 1.20);
 
         let pw = pixmap.width() as i32;
         let ph = pixmap.height() as i32;

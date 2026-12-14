@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use harness_compositor::dmabuf_interop::run_real_dmabuf_interop_test;
 use harness_compositor::drm_backend::probe_vulkan_drm_readiness;
-use harness_compositor::vulkan_engine::{Atmosphere, VulkanGlassEngine};
+use harness_compositor::vulkan_engine::{Atmosphere, InnerContentInput, VulkanGlassEngine};
 use harness_compositor::wayland_server::WaylandCompositorServer;
 use harness_compositor::window_presenter::{run_interactive_window, WindowLaunchConfig};
 use smithay_liquid_glass::{
@@ -72,6 +72,10 @@ fn spawn_wayland_client(
     cmd.env(
         "LIQUID_GLASS_RETAINED_CACHE",
         if runtime_cfg.retained_layer_cache { "1" } else { "0" },
+    );
+    cmd.env(
+        "LIQUID_GLASS_WAVE_EFFECTS",
+        if runtime_cfg.wave_effects_enabled { "1" } else { "0" },
     );
     for a in extra_args {
         cmd.arg(a);
@@ -253,6 +257,13 @@ fn main() {
                     "1" | "true" | "on" => Some(true),
                     _ => None,
                 };
+            }
+            "--wave-effects" => {
+                let v = args.next().expect("--wave-effects on|off");
+                runtime_cfg.wave_effects_enabled = matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                );
             }
             "--spawn-client" => {
                 spawn_client_bin = Some(PathBuf::from(
@@ -438,36 +449,59 @@ fn main() {
                 } else {
                     Some(frame.bgra_pixels.as_slice())
                 };
-                let stats = engine.render_offscreen_frame_with_dmabufs(
-                    &frame.glass_instances,
-                    frame.underlay_seq,
-                    underlay_slice,
-                    frame.underlay_dmabuf.as_deref(),
-                    &frame.underlay_damage,
-                    frame.overlay_buffer_seq,
-                    overlay_slice,
-                    frame.overlay_dmabuf.as_deref(),
-                    &frame.overlay_damage,
-                    &frame.sweep,
-                    Some(&out_path),
-                    None,
-                );
+                let inner_ext = (frame.inner_width > 0 && frame.inner_height > 0)
+                    .then_some((frame.inner_width, frame.inner_height));
+                let inner_in = InnerContentInput {
+                    seq: frame.inner_seq,
+                    bgra: frame.inner_bgra.as_deref().map(|v| v.as_slice()),
+                    extent: inner_ext,
+                    dmabuf: frame.inner_dmabuf.as_deref(),
+                    damage: &frame.inner_damage,
+                };
+                let c_ext = (frame.width > 0 && frame.height > 0).then(|| frame.logical_size());
+                let ptr_pos = [width as f32 * 0.35, height as f32 * 0.2];
+                let stats = engine
+                    .try_render_offscreen_frame_with_inner(
+                        &frame.glass_instances,
+                        frame.underlay_seq,
+                        underlay_slice,
+                        frame.underlay_dmabuf.as_deref(),
+                        &frame.underlay_damage,
+                        inner_in,
+                        frame.overlay_buffer_seq,
+                        overlay_slice,
+                        frame.overlay_dmabuf.as_deref(),
+                        &frame.overlay_damage,
+                        c_ext,
+                        &frame.sweep,
+                        ptr_pos,
+                        0.35,
+                        Some(&out_path),
+                        None,
+                    )
+                    .expect("headless offscreen frame render failed");
 
                 // 第二帧验证：静态背景（含相同 Underlay）不触发 13-Tap Compute 降采样（日常模糊开销 = 0）
-                let stats_static = engine.render_offscreen_frame_with_dmabufs(
-                    &frame.glass_instances,
-                    frame.underlay_seq,
-                    underlay_slice,
-                    frame.underlay_dmabuf.as_deref(),
-                    &frame.underlay_damage,
-                    frame.overlay_buffer_seq,
-                    overlay_slice,
-                    frame.overlay_dmabuf.as_deref(),
-                    &frame.overlay_damage,
-                    &frame.sweep,
-                    Some(&out_path),
-                    None,
-                );
+                let stats_static = engine
+                    .try_render_offscreen_frame_with_inner(
+                        &frame.glass_instances,
+                        frame.underlay_seq,
+                        underlay_slice,
+                        frame.underlay_dmabuf.as_deref(),
+                        &frame.underlay_damage,
+                        inner_in,
+                        frame.overlay_buffer_seq,
+                        overlay_slice,
+                        frame.overlay_dmabuf.as_deref(),
+                        &frame.overlay_damage,
+                        c_ext,
+                        &frame.sweep,
+                        ptr_pos,
+                        0.35,
+                        Some(&out_path),
+                        None,
+                    )
+                    .expect("headless static offscreen frame render failed");
 
                 println!("=== Liquid Glass Kit · Wayland + Vulkan 1.3 End-to-End Verification ===");
                 println!("Wayland Socket      : {}", wl_server.socket_path.display());
@@ -487,10 +521,10 @@ fn main() {
                     engine.pipeline_cache_saved_bytes
                 );
                 println!(
-                    "Client Commit Seq   : #{} ({}x{} wl_shm ARGB8888, underlay_seq={})",
-                    frame.commit_seq, frame.width, frame.height, frame.underlay_seq
+                    "Client Commit Seq   : #{} ({}x{} wl_shm ARGB8888, underlay_seq={}, inner_seq={})",
+                    frame.commit_seq, frame.width, frame.height, frame.underlay_seq, frame.inner_seq
                 );
-                println!("z_glass_shell_v1 v3 : {} panels ({} bytes std430 SSBO)", stats.glass_panels, stats.ssbo_bytes);
+                println!("z_glass_shell_v1 v4 : {} panels ({} bytes std430 SSBO)", stats.glass_panels, stats.ssbo_bytes);
                 println!("Expanded Damage     : {} rects synced with wl_surface.commit()", frame.damage_rects.len());
                 println!("Vulkan Device       : {}", stats.device_name);
                 println!(
@@ -926,6 +960,16 @@ fn run_e2e_sweep_animation_verification(
             let frame = wl.state.latest_frame.clone().unwrap();
             let underlay_slice = frame.underlay_bgra.as_deref().map(|v| v.as_slice());
             let overlay_slice = Some(frame.bgra_pixels.as_slice());
+            let inner_ext = (frame.inner_width > 0 && frame.inner_height > 0)
+                .then_some((frame.inner_width, frame.inner_height));
+            let inner_in = InnerContentInput {
+                seq: frame.inner_seq,
+                bgra: frame.inner_bgra.as_deref().map(|v| v.as_slice()),
+                extent: inner_ext,
+                dmabuf: frame.inner_dmabuf.as_deref(),
+                damage: &frame.inner_damage,
+            };
+            let c_ext = (frame.width > 0 && frame.height > 0).then(|| frame.logical_size());
             let dump_path = if retained_on && (k == 0 || k == frames / 2 || k + 1 == frames) {
                 Some(out_dir.join(format!("sweep_anim_frame{}.png", k + 1)))
             } else {
@@ -933,19 +977,26 @@ fn run_e2e_sweep_animation_verification(
             };
             let mut rgba = Vec::new();
             let stats = unsafe {
-                engine.render_offscreen_frame_full(
-                    &frame.glass_instances,
-                    frame.underlay_seq,
-                    underlay_slice,
-                    &frame.underlay_damage,
-                    frame.commit_seq,
-                    overlay_slice,
-                    None,
-                    &frame.overlay_damage,
-                    &frame.sweep,
-                    dump_path.as_deref(),
-                    Some(&mut rgba),
-                )
+                engine
+                    .try_render_offscreen_frame_with_inner(
+                        &frame.glass_instances,
+                        frame.underlay_seq,
+                        underlay_slice,
+                        frame.underlay_dmabuf.as_deref(),
+                        &frame.underlay_damage,
+                        inner_in,
+                        frame.commit_seq,
+                        overlay_slice,
+                        None,
+                        &frame.overlay_damage,
+                        c_ext,
+                        &frame.sweep,
+                        [width as f32 * 0.35, height as f32 * 0.2],
+                        0.35,
+                        dump_path.as_deref(),
+                        Some(&mut rgba),
+                    )
+                    .expect("sweep anim frame render failed")
             };
             seq_pixels.push(rgba);
             seq_progress.push(frame.sweep.progress);

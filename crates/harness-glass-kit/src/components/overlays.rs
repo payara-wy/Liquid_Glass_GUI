@@ -197,6 +197,8 @@ impl GlassSelect {
             }
         }
 
+        let sel_inner = if frame.has_inner_layer() { 0.46 } else { 0.0 };
+        trig_style.inner_depth = sel_inner;
         if p01 > 0.04 && !parted {
             let neck_bridge = (1.0 - (p01 - 0.82).max(0.0) * 6.5).clamp(0.22, 1.0);
             let melt_k = lerp(34.0, 22.0, p01) * neck_bridge;
@@ -216,18 +218,19 @@ impl GlassSelect {
             frame.push_glass(trig_rect, trig_style);
             if parted {
                 // 颈部断开后列表独立落定为 Card 磨砂玻璃（无额外高光，细腻边线与柔和投影）
-                let list_style = GlassStyle::field_or_surface(
+                let mut list_style = GlassStyle::field_or_surface(
                     18.0,
                     frame.palette.clear_glass_tint(),
                     if light { 0.42 } else { 0.24 },
                     2.4,
                     light,
                 );
+                list_style.inner_depth = sel_inner;
                 frame.push_glass(list_rect, list_style);
             }
         }
 
-        // 触发器文字（支持 placeholder）+ 下拉箭头
+        // 触发器文字（支持 placeholder）+ 下拉箭头入夹层
         let (cur_label, trig_col) = match self.selected.and_then(|i| self.options.get(i)) {
             Some(opt) => (opt.label.as_str(), frame.palette.ink_primary),
             None => (self.placeholder.as_str(), frame.palette.ink_muted),
@@ -246,13 +249,14 @@ impl GlassSelect {
                 trig_col
             },
         );
+        let chev_col = frame.palette.ink_secondary;
         KitPainter::draw_icon(
-            frame.overlay,
+            frame.icon_layer(),
             IconKind::ChevronDown,
             trig_rect.x + trig_rect.w - 18.0,
             trig_rect.y + trig_rect.h * 0.5,
             13.0,
-            frame.palette.ink_secondary,
+            chev_col,
         );
 
         // 错峰入场选项文字（模拟 `--glass-i` 队列顺序显现）与勾选
@@ -301,7 +305,7 @@ impl GlassSelect {
                         [0.38, 0.80, 1.0]
                     };
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         IconKind::Check,
                         list_rect.x + list_rect.w - 18.0,
                         row_y + row_h * 0.5 + slide_y,
@@ -456,6 +460,9 @@ impl GlassDropdownMenu {
                 }
 
                 self.paint_hover_underlay(frame, menu_rect, row_h, p);
+                if frame.has_inner_layer() {
+                    style.inner_depth = 0.46;
+                }
                 frame.push_glass(self.trigger_rect, style);
                 self.paint_trigger_label(frame, self.trigger_rect, 1.0);
                 self.paint_items(frame, menu_rect, row_h, p);
@@ -492,6 +499,9 @@ impl GlassDropdownMenu {
                     light,
                 );
                 style.refraction_px = lerp(24.0, 18.0, p);
+                if frame.has_inner_layer() {
+                    style.inner_depth = 0.46;
+                }
                 frame.push_glass(cur, style);
 
                 if p < 0.32 {
@@ -548,7 +558,7 @@ impl GlassDropdownMenu {
             ink,
         );
         KitPainter::draw_icon(
-            frame.overlay,
+            frame.icon_layer(),
             IconKind::ChevronDown,
             rect.x + rect.w - 18.0,
             rect.y + rect.h * 0.5,
@@ -588,7 +598,7 @@ impl GlassDropdownMenu {
                 Color::from_rgba8(242, 248, 255, a)
             };
             KitPainter::draw_icon(
-                frame.overlay,
+                frame.icon_layer(),
                 item.icon,
                 menu_rect.x + 22.0,
                 ry + row_h * 0.5,
@@ -760,6 +770,10 @@ impl GlassPopover {
         );
         style.refraction_px = lerp(24.0, 18.0, p);
         style.inner_shading = lerp(1.0, 0.72, p);
+        let pop_inner = if frame.has_inner_layer() { 0.46 } else { 0.0 };
+        if self.trigger_icon.is_some() && p < 0.35 {
+            style.inner_depth = pop_inner;
+        }
         frame.push_glass(cur, style);
 
         if p < 0.35 {
@@ -772,7 +786,14 @@ impl GlassPopover {
             if let Some(ic) = self.trigger_icon {
                 let tw = frame.painter.measure_text_width(&self.trigger_label, 14.0, true);
                 let sx = cur.x + (cur.w - (15.0 + 6.0 + tw)) * 0.5;
-                KitPainter::draw_icon(frame.overlay, ic, sx + 7.5, cur.y + cur.h * 0.5, 14.5, col);
+                KitPainter::draw_icon(
+                    frame.icon_layer(),
+                    ic,
+                    sx + 7.5,
+                    cur.y + cur.h * 0.5,
+                    14.5,
+                    col,
+                );
                 frame.painter.draw_text_left(
                     frame.overlay,
                     &self.trigger_label,
@@ -812,17 +833,18 @@ impl GlassPopover {
                 ink,
             );
 
-            // 右上角圆角关闭玻璃微钮
+            // 右上角圆角关闭玻璃微钮（图标入玻璃夹层）
             let close_r = RectF::new(cur.x + cur.w - 36.0, cur.y + 12.0, 24.0, 24.0);
-            let close_style = GlassStyle::crystal_clear_button(
+            let mut close_style = GlassStyle::crystal_clear_button(
                 24.0,
                 frame.palette.clear_glass_tint(),
                 0.14,
                 0.0,
             );
+            close_style.inner_depth = pop_inner;
             frame.push_glass(close_r, close_style);
             let (ccx, ccy) = close_r.center();
-            KitPainter::draw_icon(frame.overlay, IconKind::CloseX, ccx, ccy, 11.0, ink);
+            KitPainter::draw_icon(frame.icon_layer(), IconKind::CloseX, ccx, ccy, 11.0, ink);
 
             let mut content_y = cur.y + 42.0;
             if !self.description.is_empty() {
@@ -952,7 +974,7 @@ pub enum MenuEntry {
     Divider,
 }
 
-/// #14 `GlassMenu` — 触发钮玻璃沿四向（`Bottom`/`Top`/`Left`/`Right`）倾泻成长为完整菜单 + 可展开侧边子菜单
+/// #14 `GlassMenu` — iOS 26 四弹簧抛射展开（v3.4.6 `MENU`：前缘超调约 1/7 回弹、圆角退圆、内容 1.22×→1× 落定）+ 侧边子菜单
 #[derive(Debug, Clone)]
 pub struct GlassMenu {
     pub trigger_rect: Option<RectF>,
@@ -965,6 +987,8 @@ pub struct GlassMenu {
     pub open: bool,
     pub tempo: GlassTempo,
     pub open_spring: Spring1D,
+    /// iOS 26 四弹簧抛射展开状态机（`reach`/`size`/`reachAcross`/`sizeAcross`）
+    pub throw: crate::physics::MenuThrowState,
 }
 
 impl GlassMenu {
@@ -982,10 +1006,11 @@ impl GlassMenu {
             open: true,
             tempo,
             open_spring: Spring1D::new(1.0, tempo.popup_spring()),
+            throw: crate::physics::MenuThrowState::new(true),
         }
     }
 
-    /// 构造带四向 `grow` 倾泻成长动画的完整 `GlassMenu`（触发钮玻璃生长为菜单，前沿领先于后沿）
+    /// 构造带 iOS 26 四弹簧抛射成长动画的完整 `GlassMenu`（前缘冲过菜单约 1/7 再回落，内容 1.22×→1× 落定）
     pub fn with_trigger(
         trigger_rect: RectF,
         trigger_icon: IconKind,
@@ -1007,67 +1032,54 @@ impl GlassMenu {
             open,
             tempo,
             open_spring: Spring1D::new(if open { 1.0 } else { 0.0 }, tempo.popup_spring()),
+            throw: crate::physics::MenuThrowState::new(open),
         }
     }
 
     pub fn set_open(&mut self, open: bool) {
         self.open = open;
         self.open_spring.set_target(if open { 1.0 } else { 0.0 });
+        self.throw.set_open(open, self.tempo);
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
-        self.open_spring.step(dt)
+        let a = self.open_spring.step(dt);
+        let b = self.throw.step(dt);
+        a || b
     }
 
     pub fn render(&self, frame: &mut GlassFrameBuilder) {
-        let p = self.open_spring.value.clamp(0.0, 1.0);
         let light = frame.palette.is_light();
 
-        // 计算 `grow` 动画当前几何：朝向菜单的前沿边缘领先展开（`lead_p`），后沿随后跟上（`trail_p`）
-        let cur_rect = if let Some(tr) = self.trigger_rect {
-            let lead_p = smoothstep(0.0, 0.78, p);
-            let trail_p = smoothstep(0.14, 1.0, p);
-            let (l, r, t, b) = match self.side {
-                PopupSide::Bottom => (
-                    lerp(tr.x, self.rect.x, trail_p),
-                    lerp(tr.x + tr.w, self.rect.x + self.rect.w, trail_p),
-                    lerp(tr.y, self.rect.y, trail_p),
-                    lerp(tr.y + tr.h, self.rect.y + self.rect.h, lead_p),
-                ),
-                PopupSide::Top => (
-                    lerp(tr.x, self.rect.x, trail_p),
-                    lerp(tr.x + tr.w, self.rect.x + self.rect.w, trail_p),
-                    lerp(tr.y, self.rect.y, lead_p),
-                    lerp(tr.y + tr.h, self.rect.y + self.rect.h, trail_p),
-                ),
-                PopupSide::Right => (
-                    lerp(tr.x, self.rect.x, trail_p),
-                    lerp(tr.x + tr.w, self.rect.x + self.rect.w, lead_p),
-                    lerp(tr.y, self.rect.y, trail_p),
-                    lerp(tr.y + tr.h, self.rect.y + self.rect.h, trail_p),
-                ),
-                PopupSide::Left => (
-                    lerp(tr.x, self.rect.x, lead_p),
-                    lerp(tr.x + tr.w, self.rect.x + self.rect.w, trail_p),
-                    lerp(tr.y, self.rect.y, trail_p),
-                    lerp(tr.y + tr.h, self.rect.y + self.rect.h, trail_p),
-                ),
+        // 计算 iOS 26 四弹簧抛射包络（v3.4.6 `MENU`）
+        let (cur_rect, rad, label_alpha, content_alpha, frost_mix) =
+            if let Some(tr) = self.trigger_rect {
+                let along_y = matches!(self.side, PopupSide::Bottom | PopupSide::Top);
+                let tf = self.throw.evaluate(
+                    [tr.x, tr.y, tr.w, tr.h],
+                    [self.rect.x, self.rect.y, self.rect.w, self.rect.h],
+                    20.0,
+                    along_y,
+                );
+                let w = (tf.half_w * 2.0).max(20.0);
+                let h = (tf.half_h * 2.0).max(20.0);
+                (
+                    RectF::new(tf.cx - w * 0.5, tf.cy - h * 0.5, w, h),
+                    tf.radius,
+                    tf.label_alpha,
+                    tf.content_alpha,
+                    tf.frost_mix,
+                )
+            } else {
+                let p = self.open_spring.value.clamp(0.0, 1.0);
+                (self.rect, 20.0, 0.0, p, p)
             };
-            RectF::new(l, t, (r - l).max(20.0), (b - t).max(20.0))
-        } else {
-            self.rect
-        };
 
-        let rad = if let Some(tr) = self.trigger_rect {
-            lerp(tr.h * 0.5, 20.0, p)
-        } else {
-            20.0
-        };
-        let style = GlassStyle::field_or_surface(
+        let mut style = GlassStyle::field_or_surface(
             rad,
             frame.palette.clear_glass_tint(),
-            lerp(0.16, if light { 0.30 } else { 0.20 }, p),
-            lerp(0.9, 2.1, p),
+            lerp(0.16, if light { 0.30 } else { 0.20 }, frost_mix),
+            lerp(0.9, 2.1, frost_mix),
             light,
         );
 
@@ -1083,7 +1095,7 @@ impl GlassMenu {
             cursor_y += h;
         }
 
-        if p > 0.55 {
+        if content_alpha > 0.35 {
             if let Some(hi) = self.hovered_index {
                 if let Some(&(y, h)) = positions.get(hi) {
                     if y + h <= cur_rect.y + cur_rect.h {
@@ -1091,18 +1103,24 @@ impl GlassMenu {
                             frame.underlay,
                             RectF::new(cur_rect.x + 8.0, y + 1.0, cur_rect.w - 16.0, h - 2.0),
                             10.0,
-                            rgba_from_rgb(frame.palette.accent_blue, 44),
+                            rgba_from_rgb(
+                                frame.palette.accent_blue,
+                                (44.0 * content_alpha).round() as u8,
+                            ),
                         );
                     }
                 }
             }
         }
 
+        if frame.has_inner_layer() {
+            style.inner_depth = 0.46;
+        }
         frame.push_glass(cur_rect, style);
 
-        // 收起态绘制触发钮图标/文案
-        if p < 0.35 && self.trigger_rect.is_some() {
-            let a = ((1.0 - p / 0.35).clamp(0.0, 1.0) * 242.0).round() as u8;
+        // 触发钮标签按 MENU.labelFrom..labelTo (0.01..0.12) 极快隐退
+        if label_alpha > 0.02 && self.trigger_rect.is_some() {
+            let a = (label_alpha.clamp(0.0, 1.0) * 242.0).round() as u8;
             let col = if light {
                 Color::from_rgba8(18, 22, 28, a)
             } else {
@@ -1110,20 +1128,19 @@ impl GlassMenu {
             };
             if self.trigger_label.is_empty() {
                 let (cx, cy) = cur_rect.center();
-                KitPainter::draw_icon(frame.overlay, self.trigger_icon, cx, cy, 15.0, col);
+                KitPainter::draw_icon(frame.icon_layer(), self.trigger_icon, cx, cy, 15.0, col);
             } else {
                 frame
                     .painter
                     .draw_text_centered(frame.overlay, &self.trigger_label, cur_rect, 13.5, true, col);
             }
+        }
+
+        if content_alpha <= 0.04 {
             return;
         }
 
-        if p <= 0.35 {
-            return;
-        }
-
-        let item_a = (((p - 0.35) / 0.65).clamp(0.0, 1.0) * 242.0).round() as u8;
+        let item_a = (content_alpha.clamp(0.0, 1.0) * 242.0).round() as u8;
         let base_ink = if light {
             Color::from_rgba8(18, 22, 28, item_a)
         } else {
@@ -1134,6 +1151,7 @@ impl GlassMenu {
         } else {
             Color::from_rgba8(152, 168, 190, item_a)
         };
+        let palette = frame.palette;
 
         let mut open_submenu: Option<(f32, &[String])> = None;
 
@@ -1165,23 +1183,23 @@ impl GlassMenu {
                         cur_rect.x + cur_rect.w - 14.0,
                         cy,
                         1.0,
-                        frame.palette.divider,
+                        palette.divider,
                     );
                 }
                 MenuEntry::Checkbox { label, checked } => {
                     let ink = if is_hov {
-                        rgba_from_rgb(frame.palette.accent_blue, item_a)
+                        rgba_from_rgb(palette.accent_blue, item_a)
                     } else {
                         base_ink
                     };
                     if *checked {
                         KitPainter::draw_icon(
-                            frame.overlay,
+                            frame.icon_layer(),
                             IconKind::Check,
                             cur_rect.x + 22.0,
                             cy,
                             12.5,
-                            rgba_from_rgb(frame.palette.accent_blue, item_a),
+                            rgba_from_rgb(palette.accent_blue, item_a),
                         );
                     }
                     frame.painter.draw_text_left(
@@ -1197,25 +1215,25 @@ impl GlassMenu {
                 }
                 MenuEntry::Radio { label, selected } => {
                     let ink = if is_hov {
-                        rgba_from_rgb(frame.palette.accent_blue, item_a)
+                        rgba_from_rgb(palette.accent_blue, item_a)
                     } else {
                         base_ink
                     };
                     if *selected {
                         KitPainter::fill_circle(
-                            frame.overlay,
+                            frame.icon_layer(),
                             cur_rect.x + 22.0,
                             cy,
                             3.6,
-                            rgba_from_rgb(frame.palette.accent_blue, item_a),
+                            rgba_from_rgb(palette.accent_blue, item_a),
                         );
                     } else {
                         KitPainter::stroke_circle(
-                            frame.overlay,
+                            frame.icon_layer(),
                             cur_rect.x + 22.0,
                             cy,
                             4.2,
-                            1.1,
+                            1.2,
                             muted,
                         );
                     }
@@ -1231,8 +1249,15 @@ impl GlassMenu {
                     );
                 }
                 MenuEntry::Destructive { icon, label } => {
-                    let red = rgba_from_rgb(frame.palette.accent_red, item_a);
-                    KitPainter::draw_icon(frame.overlay, *icon, cur_rect.x + 22.0, cy, 13.5, red);
+                    let red = rgba_from_rgb(palette.accent_red, item_a);
+                    KitPainter::draw_icon(
+                        frame.icon_layer(),
+                        *icon,
+                        cur_rect.x + 22.0,
+                        cy,
+                        13.5,
+                        red,
+                    );
                     frame.painter.draw_text_left(
                         frame.overlay,
                         label,
@@ -1251,11 +1276,18 @@ impl GlassMenu {
                     open,
                 } => {
                     let ink = if is_hov || *open {
-                        rgba_from_rgb(frame.palette.accent_blue, item_a)
+                        rgba_from_rgb(palette.accent_blue, item_a)
                     } else {
                         base_ink
                     };
-                    KitPainter::draw_icon(frame.overlay, *icon, cur_rect.x + 22.0, cy, 13.5, ink);
+                    KitPainter::draw_icon(
+                        frame.icon_layer(),
+                        *icon,
+                        cur_rect.x + 22.0,
+                        cy,
+                        13.5,
+                        ink,
+                    );
                     frame.painter.draw_text_left(
                         frame.overlay,
                         label,
@@ -1267,14 +1299,14 @@ impl GlassMenu {
                         ink,
                     );
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         IconKind::ChevronRight,
                         cur_rect.x + cur_rect.w - 18.0,
                         cy,
                         11.5,
                         ink,
                     );
-                    if *open && p > 0.85 {
+                    if *open && content_alpha > 0.85 {
                         open_submenu = Some((y - 6.0, items.as_slice()));
                     }
                 }
@@ -1286,23 +1318,23 @@ impl GlassMenu {
                     submenu,
                 } => {
                     let ink = if is_hov {
-                        rgba_from_rgb(frame.palette.accent_blue, item_a)
+                        rgba_from_rgb(palette.accent_blue, item_a)
                     } else {
                         base_ink
                     };
                     if let Some(is_checked) = checked {
                         if *is_checked {
                             KitPainter::draw_icon(
-                                frame.overlay,
+                                frame.icon_layer(),
                                 IconKind::Check,
                                 cur_rect.x + 22.0,
                                 cy,
                                 13.0,
-                                rgba_from_rgb(frame.palette.accent_blue, item_a),
+                                rgba_from_rgb(palette.accent_blue, item_a),
                             );
                         } else {
                             KitPainter::stroke_circle(
-                                frame.overlay,
+                                frame.icon_layer(),
                                 cur_rect.x + 22.0,
                                 cy,
                                 4.5,
@@ -1311,7 +1343,14 @@ impl GlassMenu {
                             );
                         }
                     } else {
-                        KitPainter::draw_icon(frame.overlay, *icon, cur_rect.x + 22.0, cy, 13.5, ink);
+                        KitPainter::draw_icon(
+                            frame.icon_layer(),
+                            *icon,
+                            cur_rect.x + 22.0,
+                            cy,
+                            13.5,
+                            ink,
+                        );
                     }
                     frame.painter.draw_text_left(
                         frame.overlay,
@@ -1325,7 +1364,7 @@ impl GlassMenu {
                     );
                     if *submenu {
                         KitPainter::draw_icon(
-                            frame.overlay,
+                            frame.icon_layer(),
                             IconKind::ChevronRight,
                             cur_rect.x + cur_rect.w - 18.0,
                             cy,

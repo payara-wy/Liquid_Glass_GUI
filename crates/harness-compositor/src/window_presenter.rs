@@ -750,7 +750,7 @@ impl InteractiveApp {
 
             let default_sweep = smithay_liquid_glass::SweepWaveParams::default();
             let mut pending_releases: Vec<Arc<crate::wayland_server::DeferredWlBufferRelease>> =
-                Vec::with_capacity(2);
+                Vec::with_capacity(3);
             let (
                 instances,
                 u_seq,
@@ -758,6 +758,7 @@ impl InteractiveApp {
                 u_extent,
                 u_dmabuf,
                 u_dmg,
+                inner_input,
                 o_buf_seq,
                 mut pixels,
                 o_extent,
@@ -773,12 +774,24 @@ impl InteractiveApp {
                     if let Some(rel) = &f.underlay_dmabuf_release {
                         pending_releases.push(Arc::clone(rel));
                     }
+                    if let Some(rel) = &f.inner_dmabuf_release {
+                        pending_releases.push(Arc::clone(rel));
+                    }
                     let u_ext = (f.underlay_width > 0 && f.underlay_height > 0)
                         .then_some((f.underlay_width, f.underlay_height));
+                    let i_ext = (f.inner_width > 0 && f.inner_height > 0)
+                        .then_some((f.inner_width, f.inner_height));
                     let o_ext = (f.width > 0 && f.height > 0).then_some((f.width, f.height));
                     // 玻璃与波纹坐标采用客户端表面逻辑尺寸（buffer_px / buffer_scale），
-                    // 让 HiDPI 客户端既以原生 2×/3× 物理像素提交 crisp overlay/underlay，又与逻辑玻璃坐标 100% 精准对齐！
+                    // 让 HiDPI 客户端既以原生 2×/3× 物理像素提交 crisp overlay/underlay/inner，又与逻辑玻璃坐标 100% 精准对齐！
                     let c_ext = (f.width > 0 && f.height > 0).then(|| f.logical_size());
+                    let inner_in = crate::vulkan_engine::InnerContentInput {
+                        seq: f.inner_seq,
+                        bgra: f.inner_bgra.as_deref().map(|v| v.as_slice()),
+                        extent: i_ext,
+                        dmabuf: f.inner_dmabuf.as_deref(),
+                        damage: f.inner_damage.as_slice(),
+                    };
                     (
                         f.glass_instances.as_slice(),
                         f.underlay_seq,
@@ -786,6 +799,7 @@ impl InteractiveApp {
                         u_ext,
                         f.underlay_dmabuf.as_deref(),
                         f.underlay_damage.as_slice(),
+                        inner_in,
                         f.overlay_buffer_seq,
                         if f.bgra_pixels.is_empty() {
                             None
@@ -806,6 +820,7 @@ impl InteractiveApp {
                     None,
                     None,
                     &[][..],
+                    crate::vulkan_engine::InnerContentInput::default(),
                     0,
                     None,
                     None,
@@ -827,7 +842,7 @@ impl InteractiveApp {
             } else {
                 0.35
             };
-            let _ = engine.record_composite_to_target_slot_tolerant(
+            let _ = engine.record_composite_to_target_slot_with_inner(
                 slot_cmd,
                 slot_idx,
                 sc.images[img_i],
@@ -840,6 +855,7 @@ impl InteractiveApp {
                 u_extent,
                 u_dmabuf,
                 u_dmg,
+                inner_input,
                 o_buf_seq,
                 pixels,
                 o_extent,

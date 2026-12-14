@@ -11,6 +11,8 @@ fn main() {
         "shaders/liquid_glass.frag",
         "shaders/wave_sweep.vert",
         "shaders/wave_sweep.frag",
+        "shaders/wave_particles.vert",
+        "shaders/wave_particles.frag",
     ];
 
     for shader in &shaders {

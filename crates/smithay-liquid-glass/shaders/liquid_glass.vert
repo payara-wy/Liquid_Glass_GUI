@@ -28,6 +28,9 @@ layout(push_constant) uniform PushConstants {
     float uLightMix;
     float uMipLodBias;
     float uSharpBicubic;
+    vec2 uInnerUvScale;
+    float uHasInner;
+    float uPad0;
 } pc;
 
 layout(location = 0) out vec2 vLocalPos;

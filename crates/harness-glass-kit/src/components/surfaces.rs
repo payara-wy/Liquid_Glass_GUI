@@ -210,13 +210,16 @@ impl GlassCard {
         style.refraction_px = 26.0;
         style.dispersion = 0.14;
         style.inner_shading = 0.82;
+        if frame.has_inner_layer() {
+            style.inner_depth = 0.56;
+        }
         frame.push_glass(r, style);
 
-        // 3. 卡片前景图文
+        // 3. 卡片图标/表环/专辑图入「玻璃夹层 (inner)」，文字保持在顶层清晰 overlay
         match self.preset {
             CardPreset::Weather => {
                 KitPainter::draw_icon(
-                    frame.overlay,
+                    frame.icon_layer(),
                     IconKind::SunCloud,
                     r.x + 34.0,
                     r.y + 34.0,
@@ -312,7 +315,7 @@ impl GlassCard {
                 for (i, (title, note, rgb)) in tasks.iter().enumerate() {
                     let ry = r.y + 62.0 + i as f32 * 40.0;
                     KitPainter::fill_rounded_rect(
-                        frame.overlay,
+                        frame.icon_layer(),
                         RectF::new(r.x + 20.0, ry, 4.0, 28.0),
                         2.0,
                         rgba_from_rgb(*rgb, 245),
@@ -345,7 +348,7 @@ impl GlassCard {
                 let ring_r = 24.0;
                 let pink = frame.palette.accent_pink;
                 KitPainter::stroke_circle(
-                    frame.overlay,
+                    frame.icon_layer(),
                     ring_cx,
                     ring_cy,
                     ring_r,
@@ -353,7 +356,7 @@ impl GlassCard {
                     rgba_from_rgb(pink, 56),
                 );
                 KitPainter::stroke_arc(
-                    frame.overlay,
+                    frame.icon_layer(),
                     ring_cx,
                     ring_cy,
                     ring_r,
@@ -363,7 +366,7 @@ impl GlassCard {
                     rgba_from_rgb(pink, 245),
                 );
                 KitPainter::draw_icon(
-                    frame.overlay,
+                    frame.icon_layer(),
                     IconKind::Flame,
                     ring_cx,
                     ring_cy,
@@ -400,13 +403,14 @@ impl GlassCard {
                 let step_h = (r.h - 28.0) / devices.len() as f32;
                 for (i, (ic, name, pct, col)) in devices.iter().enumerate() {
                     let y = r.y + 14.0 + i as f32 * step_h;
+                    let ink_p = frame.palette.ink_primary;
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         *ic,
                         r.x + 22.0,
                         y + 8.0,
                         12.5,
-                        frame.palette.ink_primary,
+                        ink_p,
                     );
                     frame.painter.draw_text_left(
                         frame.overlay,
@@ -443,7 +447,7 @@ impl GlassCard {
             CardPreset::NowPlaying => {
                 let art = RectF::new(r.x + 16.0, r.y + (r.h - 72.0) * 0.5, 72.0, 72.0);
                 KitPainter::fill_gradient_rounded_rect(
-                    frame.overlay,
+                    frame.icon_layer(),
                     art,
                     16.0,
                     Point::from_xy(art.x, art.y),
@@ -454,7 +458,7 @@ impl GlassCard {
                     ],
                 );
                 KitPainter::fill_circle(
-                    frame.overlay,
+                    frame.icon_layer(),
                     art.x + 22.0,
                     art.y + 22.0,
                     14.0,
@@ -629,41 +633,23 @@ impl GlassDialog {
         );
         style.shadow_bleed_px = 38.0;
         style.shadow_alpha = if light { 0.24 } else { 0.38 };
+        if self.icon.is_some() && frame.has_inner_layer() {
+            style.inner_depth = 0.52;
+        }
         frame.push_glass(r, style);
 
-        // 3. 可选顶部居中 Alert 图标 + 标题 + 正文 + 可选表单胶囊/复选框
+        // 3. 可选顶部 Alert 图标入「玻璃夹层 (inner)」，标题与正文留在顶层清晰 overlay
         let mut cur_y = r.y + 20.0;
         if let Some(ic) = self.icon {
             let ic_r = RectF::new(r.x + 22.0, cur_y, 30.0, 30.0);
-            KitPainter::fill_rounded_rect(
-                frame.overlay,
-                ic_r,
-                9.0,
-                rgba_from_rgb(
-                    if self.destructive {
-                        frame.palette.accent_red
-                    } else {
-                        frame.palette.accent_blue
-                    },
-                    36,
-                ),
-            );
+            let accent = if self.destructive {
+                frame.palette.accent_red
+            } else {
+                frame.palette.accent_blue
+            };
+            KitPainter::fill_rounded_rect(frame.icon_layer(), ic_r, 9.0, rgba_from_rgb(accent, 36));
             let (ix, iy) = ic_r.center();
-            KitPainter::draw_icon(
-                frame.overlay,
-                ic,
-                ix,
-                iy,
-                16.0,
-                rgba_from_rgb(
-                    if self.destructive {
-                        frame.palette.accent_red
-                    } else {
-                        frame.palette.accent_blue
-                    },
-                    240,
-                ),
-            );
+            KitPainter::draw_icon(frame.icon_layer(), ic, ix, iy, 16.0, rgba_from_rgb(accent, 240));
             cur_y += 38.0;
         }
 
@@ -893,6 +879,9 @@ impl GlassToast {
         );
         style.shadow_bleed_px = 26.0;
         style.shadow_alpha = if light { 0.16 } else { 0.28 };
+        if frame.has_inner_layer() {
+            style.inner_depth = 0.50;
+        }
         frame.push_glass(r, style);
 
         let a = (p.clamp(0.0, 1.0) * depth_vis * 244.0).round() as u8;
@@ -900,9 +889,16 @@ impl GlassToast {
         let text_x;
 
         if let Some((initials, rgb)) = &self.avatar {
-            KitPainter::fill_circle(frame.overlay, r.x + 26.0, cy, 14.0, rgba_from_rgb(*rgb, a));
-            frame.painter.draw_text_centered(
-                frame.overlay,
+            KitPainter::fill_circle(
+                frame.icon_layer(),
+                r.x + 26.0,
+                cy,
+                14.0,
+                rgba_from_rgb(*rgb, a),
+            );
+            let (painter, ipx) = frame.icon_painter();
+            painter.draw_text_centered(
+                ipx,
                 initials,
                 RectF::new(r.x + 12.0, cy - 10.0, 28.0, 20.0),
                 11.0,
@@ -911,28 +907,29 @@ impl GlassToast {
             );
             text_x = r.x + 48.0;
         } else {
+            let palette = frame.palette;
             match self.kind {
                 ToastKind::Default => {
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         IconKind::Bell,
                         r.x + 24.0,
                         cy,
                         14.0,
-                        frame.palette.ink_secondary,
+                        palette.ink_secondary,
                     );
                     text_x = r.x + 42.0;
                 }
                 ToastKind::Success => {
                     KitPainter::fill_circle(
-                        frame.overlay,
+                        frame.icon_layer(),
                         r.x + 24.0,
                         cy,
                         10.0,
-                        rgba_from_rgb(frame.palette.accent_green, a),
+                        rgba_from_rgb(palette.accent_green, a),
                     );
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         IconKind::Check,
                         r.x + 24.0,
                         cy,
@@ -943,36 +940,36 @@ impl GlassToast {
                 }
                 ToastKind::Info => {
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         IconKind::Info,
                         r.x + 24.0,
                         cy,
                         16.0,
-                        rgba_from_rgb(frame.palette.accent_blue, a),
+                        rgba_from_rgb(palette.accent_blue, a),
                     );
                     text_x = r.x + 42.0;
                 }
                 ToastKind::Warning => {
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         IconKind::Warning,
                         r.x + 24.0,
                         cy,
                         16.0,
-                        rgba_from_rgb(frame.palette.accent_orange, a),
+                        rgba_from_rgb(palette.accent_orange, a),
                     );
                     text_x = r.x + 42.0;
                 }
                 ToastKind::Error => {
                     KitPainter::fill_circle(
-                        frame.overlay,
+                        frame.icon_layer(),
                         r.x + 24.0,
                         cy,
                         10.0,
-                        rgba_from_rgb(frame.palette.accent_red, a),
+                        rgba_from_rgb(palette.accent_red, a),
                     );
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         IconKind::CloseX,
                         r.x + 24.0,
                         cy,
@@ -983,14 +980,14 @@ impl GlassToast {
                 }
                 ToastKind::Loading => {
                     KitPainter::stroke_arc(
-                        frame.overlay,
+                        frame.icon_layer(),
                         r.x + 24.0,
                         cy,
                         7.5,
                         self.spin_phase,
                         3.9,
                         2.0,
-                        rgba_from_rgb(frame.palette.accent_blue, a),
+                        rgba_from_rgb(palette.accent_blue, a),
                     );
                     text_x = r.x + 42.0;
                 }
@@ -1511,6 +1508,7 @@ pub enum SweepPalettePreset {
 }
 
 impl SweepPalettePreset {
+    /// 暗色表面四色波（deep -> vivid -> light -> pale）
     pub fn colors(self) -> [[f32; 4]; 4] {
         match self {
             Self::GlacierCyan => [
@@ -1563,15 +1561,83 @@ impl SweepPalettePreset {
             ],
         }
     }
+
+    /// 亮色表面专属色板（对齐 v3.4.9 `LIGHT_PALETTES`：去除发奶白的浅色高光，Mono 改中灰）
+    pub fn light_colors(self) -> [[f32; 4]; 4] {
+        match self {
+            Self::GlacierCyan => [
+                [0.12, 0.28, 0.84, 0.0],
+                [0.24, 0.56, 0.98, 1.0],
+                [0.16, 0.74, 0.88, 1.0],
+                [0.28, 0.62, 0.98, 1.0],
+            ],
+            Self::Green => [
+                [0.00, 0.58, 0.28, 0.0],
+                [0.16, 0.62, 0.24, 1.0],
+                [0.21, 0.73, 0.00, 1.0],
+                [0.24, 0.78, 0.47, 1.0],
+            ],
+            Self::Ocean => [
+                [0.08, 0.31, 0.78, 0.0],
+                [0.16, 0.47, 1.00, 1.0],
+                [0.00, 0.55, 0.86, 1.0],
+                [0.24, 0.59, 1.00, 1.0],
+            ],
+            Self::SunsetCoral => [
+                [0.78, 0.24, 0.63, 0.0],
+                [0.94, 0.27, 0.35, 1.0],
+                [1.00, 0.55, 0.24, 1.0],
+                [0.94, 0.59, 0.16, 1.0],
+            ],
+            Self::AuroraViolet => [
+                [0.32, 0.14, 0.72, 0.0],
+                [0.47, 0.43, 1.00, 1.0],
+                [0.71, 0.16, 0.90, 1.0],
+                [0.92, 0.35, 0.59, 1.0],
+            ],
+            Self::EmeraldMint => [
+                [0.00, 0.52, 0.36, 0.0],
+                [0.00, 0.68, 0.46, 1.0],
+                [0.22, 0.78, 0.54, 1.0],
+                [0.14, 0.72, 0.84, 1.0],
+            ],
+            Self::Candy => [
+                [0.92, 0.35, 0.59, 0.0],
+                [1.00, 0.73, 0.00, 1.0],
+                [0.16, 0.75, 0.86, 1.0],
+                [0.47, 0.43, 1.00, 1.0],
+            ],
+            Self::Mono => [
+                [0.41, 0.43, 0.46, 0.0],
+                [0.47, 0.49, 0.53, 1.0],
+                [0.59, 0.60, 0.64, 1.0],
+                [0.69, 0.70, 0.73, 1.0],
+            ],
+        }
+    }
+
+    /// 映射至 `wave_sweep.frag` / `wave_particles.vert` 内置 7 色调色板 ID（`0`=自定义4色, `1`=colorful, `2`=green, `3`=ocean, `4`=sunset, `5`=mono）
+    pub fn palette_id(self) -> u8 {
+        match self {
+            Self::Candy => 1,
+            Self::Green => 2,
+            Self::Ocean => 3,
+            Self::SunsetCoral => 4,
+            Self::Mono => 5,
+            Self::GlacierCyan | Self::AuroraViolet | Self::EmeraldMint => 0,
+        }
+    }
 }
 
-/// #21 `GlassSweep` 三阶段生命周期（对齐 `sweepPage` + `pullPage`）
+/// #21 `GlassSweep` 生命周期（对齐 v3.4.9–3.4.10 Distortion Waves：`Gather` 边/环发波前聚拢 + `PullLean` 拖拽倾页 + `Run` 7 色双缘动态微粒横扫）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SweepPhase {
     Idle,
-    /// 等待异步工作或 `pullPage` 拖拽期间：页面向波源方向产生引力倾斜（无色带）
+    /// 发波前聚拢（v3.4.9–3.4.10：整边 0.50s / 中心环 0.25s 先内收聚光再离岸发波）
     Gather { lean: f32 },
-    /// 波前横扫全屏（四色折射波 + 晶粒微光 + 可选 dusk 暗化）
+    /// `pullPage(slider)` 拖拽期间持续页面引力倾斜（Mode 5）
+    PullLean { lean: f32 },
+    /// 波前横扫全屏（7 色双缘折射波 + 64/89 动态微粒 + 可选旧帧→新帧 Theme Turn 双内容溶解）
     Run,
 }
 
@@ -1587,10 +1653,22 @@ pub struct GlassSweep {
     pub dusk: f32,
     pub palette: SweepPalettePreset,
     pub custom_colors: Option<[[f32; 4]; 4]>,
+    /// 亮色表面模式覆盖（`None` 时在 `render(frame)` 自动随 `frame.palette.is_light()` 判定）
+    pub light_surface: Option<bool>,
+    /// 启用 64 边缘 / 89 中心环形动态微粒系统（`SWEEP_FLAG_PARTICLES`）
+    pub particles: bool,
+    /// 下一帧提交时捕获旧帧快照至 `uPrevFrame`（一次性标志，推进一帧后自动清零）
+    pub capture_prev_next_frame: bool,
+    /// 双内容波浪翻面溶解模式（`SWEEP_FLAG_DISSOLVE_PREV`：波前旧主题、波后新主题，播完自动归零）
+    pub dissolve_prev: bool,
 }
 
 impl GlassSweep {
     pub fn new(origin: SweepOrigin, origin_px: [f32; 2], palette: SweepPalettePreset) -> Self {
+        let gather_duration_sec = match origin {
+            SweepOrigin::Center => 0.25, // v3.4.10: 中心环发波前 0.25s 轻聚拢
+            _ => 0.50,                   // v3.4.9: 整边发波前 0.50s 沿整边聚拢
+        };
         Self {
             active: false,
             phase: SweepPhase::Idle,
@@ -1598,20 +1676,29 @@ impl GlassSweep {
             origin_px,
             progress: 0.0,
             duration_sec: 1.15,
-            gather_duration_sec: 0.42,
+            gather_duration_sec,
             dusk: 0.0,
             palette,
             custom_colors: None,
+            light_surface: None,
+            particles: true,
+            capture_prev_next_frame: false,
+            dissolve_prev: false,
         }
     }
 
-    /// 对应 `pullPage(slider)`：拖拽滑块时让页面持续向波源方向倾斜
+    pub fn with_light_surface(mut self, light: bool) -> Self {
+        self.light_surface = Some(light);
+        self
+    }
+
+    /// 对应 `pullPage(slider)`：拖拽滑块时让页面持续向波源方向倾斜（Mode 5）
     pub fn set_pull_lean(&mut self, origin_px: [f32; 2], lean: f32) {
         self.origin_px = origin_px;
         let l = lean.clamp(0.0, 1.4);
         if l > 0.01 {
             self.active = true;
-            self.phase = SweepPhase::Gather { lean: l };
+            self.phase = SweepPhase::PullLean { lean: l };
             self.progress = 0.0;
         } else {
             self.active = false;
@@ -1624,16 +1711,48 @@ impl GlassSweep {
         self.origin_px = origin_px;
         self.progress = 0.0;
         self.phase = SweepPhase::Run;
+        self.dissolve_prev = false;
+        self.capture_prev_next_frame = false;
         self.active = true;
     }
 
-    /// 完整 `sweepPage`（先 Gather 倾斜再释放四色波横扫）
+    /// 完整 v3.4.9–3.4.10 `sweepPage`（整边 0.50s / 中心环 0.25s 先聚拢再释放 7 色微粒波横扫）
     pub fn trigger_with_gather(&mut self, origin: SweepOrigin, origin_px: [f32; 2]) {
         self.origin = origin;
         self.origin_px = origin_px;
+        self.gather_duration_sec = match origin {
+            SweepOrigin::Center => 0.25,
+            _ => 0.50,
+        };
+        self.progress = 0.0;
+        self.phase = SweepPhase::Gather { lean: 0.01 };
+        self.dissolve_prev = false;
+        self.capture_prev_next_frame = false;
+        self.active = true;
+    }
+
+    /// 触发 1:1 Theme Turn 双内容波浪翻面转场（对齐 `glass-sweep.ts:71-79, 1266`）：
+    /// 1) 下一帧捕获旧主题完整画面至 `uPrevFrame`；
+    /// 2) 0.25s 向主题按钮聚拢并伴随远处压暗 `dusk = 0.09`；
+    /// 3) 89 枚微粒中心折射波扫过全屏，波前保持旧主题、波后实时露出新主题。
+    pub fn trigger_theme_turn(&mut self, origin_px: [f32; 2], target_light: bool) {
+        self.origin = SweepOrigin::Center;
+        self.origin_px = origin_px;
+        self.gather_duration_sec = 0.25;
+        self.duration_sec = 1.05;
+        self.dusk = crate::physics::gather_constants::THEME_TURN_DUSK;
+        self.light_surface = Some(target_light);
+        self.particles = true;
+        self.capture_prev_next_frame = true;
+        self.dissolve_prev = true;
         self.progress = 0.0;
         self.phase = SweepPhase::Gather { lean: 0.01 };
         self.active = true;
+    }
+
+    /// 在客户端将旧帧提交给合成器捕获后调用，清除一次性捕获位（避免后续新主题帧覆写快照）
+    pub fn consume_capture_flag(&mut self) {
+        self.capture_prev_next_frame = false;
     }
 
     pub fn set_static_progress(&mut self, progress: f32) {
@@ -1652,6 +1771,7 @@ impl GlassSweep {
         }
         match self.phase {
             SweepPhase::Idle => false,
+            SweepPhase::PullLean { .. } => true,
             SweepPhase::Gather { lean } => {
                 let next = lean + dt / self.gather_duration_sec.max(0.05);
                 if next >= 1.0 {
@@ -1668,6 +1788,9 @@ impl GlassSweep {
                     self.progress = 1.0;
                     self.active = false;
                     self.phase = SweepPhase::Idle;
+                    self.dissolve_prev = false;
+                    self.capture_prev_next_frame = false;
+                    self.dusk = 0.0;
                     return false;
                 }
                 true
@@ -1675,20 +1798,47 @@ impl GlassSweep {
         }
     }
 
-    pub fn to_params(&self) -> SweepWaveParams {
+    pub fn to_params_for_surface(&self, light_surface: bool) -> SweepWaveParams {
+        let is_light = self.light_surface.unwrap_or(light_surface);
+        let palette_id = if self.custom_colors.is_some() {
+            0
+        } else {
+            self.palette.palette_id()
+        };
+        let mut cols = self.custom_colors.unwrap_or_else(|| {
+            if is_light {
+                self.palette.light_colors()
+            } else {
+                self.palette.colors()
+            }
+        });
+        cols[0][3] = self.dusk;
         match self.phase {
-            SweepPhase::Gather { lean } => SweepWaveParams {
+            SweepPhase::PullLean { lean } => SweepWaveParams {
                 active: self.active,
                 origin_mode: 5,
                 origin_px: self.origin_px,
                 progress: 0.0,
                 lean: smoothstep(0.0, 1.0, lean),
                 colors: [[0.0, 0.0, 0.0, self.dusk], [0.0; 4], [0.0; 4], [1.0; 4]],
-            },
+            }
+            .with_light_surface(is_light),
+            SweepPhase::Gather { lean } => SweepWaveParams {
+                active: self.active,
+                // 保持真实起边/中心模式（0..=4），由 wave_sweep.frag 绘制发波前整边/环形聚光（v3.4.9–3.4.10）
+                origin_mode: self.origin.mode_id(),
+                origin_px: self.origin_px,
+                progress: 0.0,
+                lean: smoothstep(0.0, 1.0, lean),
+                colors: cols,
+            }
+            .with_light_surface(is_light)
+            .with_palette_id(palette_id)
+            .with_particles(self.particles)
+            .with_capture_prev(self.capture_prev_next_frame)
+            .with_dissolve_prev(self.dissolve_prev),
             SweepPhase::Run | SweepPhase::Idle => {
                 let lean = (self.progress * std::f32::consts::PI).sin().clamp(0.0, 1.0);
-                let mut cols = self.custom_colors.unwrap_or_else(|| self.palette.colors());
-                cols[0][3] = self.dusk;
                 SweepWaveParams {
                     active: self.active,
                     origin_mode: self.origin.mode_id(),
@@ -1697,13 +1847,22 @@ impl GlassSweep {
                     lean,
                     colors: cols,
                 }
+                .with_light_surface(is_light)
+                .with_palette_id(palette_id)
+                .with_particles(self.particles)
+                .with_capture_prev(self.capture_prev_next_frame)
+                .with_dissolve_prev(self.dissolve_prev)
             }
         }
     }
 
+    pub fn to_params(&self) -> SweepWaveParams {
+        self.to_params_for_surface(self.light_surface.unwrap_or(false))
+    }
+
     pub fn render(&self, frame: &mut GlassFrameBuilder) {
         if self.active {
-            frame.set_sweep(self.to_params());
+            frame.set_sweep(self.to_params_for_surface(frame.palette.is_light()));
         }
     }
 }

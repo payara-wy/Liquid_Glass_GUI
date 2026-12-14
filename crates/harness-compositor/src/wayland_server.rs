@@ -1,6 +1,6 @@
 use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::Instant;
 
@@ -736,12 +736,18 @@ pub struct DmaBufParamsState {
     used: AtomicBool,
 }
 
+/// `wl_surface` 角色常量（互斥，防止同一表面同时扮演 Glass Overlay 与 Inner Content）
+const SURFACE_ROLE_UNDERLAY: u8 = 0;
+const SURFACE_ROLE_GLASS_OVERLAY: u8 = 1;
+const SURFACE_ROLE_INNER_CONTENT: u8 = 2;
+
 /// 绑定在 `wl_surface` 上的双缓冲状态：
-/// - 若通过 `z_glass_shell_v1.get_glass_surface` 绑定了玻璃角色，则作为「玻璃 + 前景 UI 覆盖层」
-/// - 若未绑定玻璃角色，则作为「底层可折射内容层（Underlay）」，先合入 Backdrop 再经 13-Tap Mip 金字塔被液态玻璃物理折射
+/// - `SURFACE_ROLE_GLASS_OVERLAY`（经 `get_glass_surface` 绑定）：「玻璃 + 顶层未折射前景 UI 覆盖层」
+/// - `SURFACE_ROLE_INNER_CONTENT`（经 `set_inner_surface` 绑定）：「玻璃夹层内嵌图标层（不进入 13-Tap 模糊金字塔，在着色器中按深度系数 k 独立清晰折射并位于菲涅尔高光之下）」
+/// - `SURFACE_ROLE_UNDERLAY`（默认未绑定）：「底层可折射内容层（Underlay）」，先合入 Backdrop 再经 13-Tap Mip 金字塔被液态玻璃物理折射
 pub struct SurfaceUserData {
     pub glass: Arc<GlassSurfaceState>,
-    pub has_glass_role: AtomicBool,
+    pub role: AtomicU8,
     pending: Mutex<PendingSurfaceState>,
 }
 
@@ -815,6 +821,19 @@ pub struct CommittedFrame {
     pub underlay_dmabuf_release: Option<Arc<DeferredWlBufferRelease>>,
     /// 客户端通过 `wl_surface.damage_buffer` 提交的底层脏矩形列表
     pub underlay_damage: Vec<PhysicalRect>,
+    /// 可选玻璃夹层内嵌图标层序列号（0 = 无夹层表面；`z_glass_shell_v1` v4）
+    pub inner_seq: u64,
+    /// 可选玻璃夹层真实像素尺寸
+    pub inner_width: u32,
+    pub inner_height: u32,
+    /// 可选玻璃夹层 BGRA8 Premultiplied Alpha 清晰透明像素（不进模糊金字塔）
+    pub inner_bgra: Option<Arc<Vec<u8>>>,
+    /// 可选玻璃夹层零拷贝 DMA-BUF 缓冲区
+    pub inner_dmabuf: Option<Arc<DmaBufBufferData>>,
+    /// 玻璃夹层零拷贝 DMA-BUF 延迟 `wl_buffer.release()` 令牌
+    pub inner_dmabuf_release: Option<Arc<DeferredWlBufferRelease>>,
+    /// 客户端通过 `wl_surface.damage_buffer` 提交的玻璃夹层脏矩形列表
+    pub inner_damage: Vec<PhysicalRect>,
     pub glass_instances: Vec<GlassInstance>,
     pub sweep: SweepWaveParams,
     pub damage_rects: Vec<PhysicalRect>,
@@ -846,8 +865,16 @@ pub struct CompositorState {
     pub underlay_dmabuf: Option<Arc<DmaBufBufferData>>,
     pub underlay_dmabuf_release: Option<Arc<DeferredWlBufferRelease>>,
     pub underlay_damage: Vec<PhysicalRect>,
+    pub inner_seq: u64,
+    pub inner_width: u32,
+    pub inner_height: u32,
+    pub inner_bgra: Option<Arc<Vec<u8>>>,
+    pub inner_dmabuf: Option<Arc<DmaBufBufferData>>,
+    pub inner_dmabuf_release: Option<Arc<DeferredWlBufferRelease>>,
+    pub inner_damage: Vec<PhysicalRect>,
     pub latest_frame: Option<CommittedFrame>,
     pub active_surface: Option<wl_surface::WlSurface>,
+    pub active_inner_surface: Option<wl_surface::WlSurface>,
     pub pointers: Vec<(wl_pointer::WlPointer, bool)>,
     pub keyboards: Vec<(wl_keyboard::WlKeyboard, bool)>,
     pub pointer_pos: [f32; 2],
@@ -855,6 +882,7 @@ pub struct CompositorState {
     pending_frame_callbacks: Vec<wl_callback::WlCallback>,
     last_committed_shm_buffer: Option<wl_buffer::WlBuffer>,
     last_underlay_shm_buffer: Option<wl_buffer::WlBuffer>,
+    last_inner_shm_buffer: Option<wl_buffer::WlBuffer>,
     pixel_pool: PixelBufferPool,
     shm_quota: Arc<ShmQuota>,
     serial_counter: u32,
@@ -878,8 +906,16 @@ impl CompositorState {
             underlay_dmabuf: None,
             underlay_dmabuf_release: None,
             underlay_damage: Vec::new(),
+            inner_seq: 0,
+            inner_width: 0,
+            inner_height: 0,
+            inner_bgra: None,
+            inner_dmabuf: None,
+            inner_dmabuf_release: None,
+            inner_damage: Vec::new(),
             latest_frame: None,
             active_surface: None,
+            active_inner_surface: None,
             pointers: Vec::new(),
             keyboards: Vec::new(),
             pointer_pos: [width as f32 * 0.5, height as f32 * 0.3],
@@ -887,9 +923,39 @@ impl CompositorState {
             pending_frame_callbacks: Vec::new(),
             last_committed_shm_buffer: None,
             last_underlay_shm_buffer: None,
-            pixel_pool: PixelBufferPool::new(4),
+            last_inner_shm_buffer: None,
+            pixel_pool: PixelBufferPool::new(6),
             shm_quota: Arc::new(ShmQuota::default()),
             serial_counter: 1,
+        }
+    }
+
+    /// 清空已绑定的玻璃夹层表面状态，并同步镜像至最新帧（用于 `set_inner_surface(None)` 或切换新表面）
+    fn clear_inner_surface_state(&mut self) {
+        self.inner_seq += 1;
+        self.inner_width = 0;
+        self.inner_height = 0;
+        if let Some(old) = self.inner_bgra.take() {
+            self.pixel_pool.recycle_arc(old);
+        }
+        self.inner_dmabuf = None;
+        self.inner_dmabuf_release = None;
+        self.inner_damage.clear();
+        if let Some(prev) = self.last_inner_shm_buffer.take() {
+            if prev.is_alive() {
+                prev.release();
+            }
+        }
+        if let Some(existing) = self.latest_frame.as_mut() {
+            existing.inner_seq = self.inner_seq;
+            existing.inner_width = 0;
+            existing.inner_height = 0;
+            if let Some(old) = existing.inner_bgra.take() {
+                self.pixel_pool.recycle_arc(old);
+            }
+            existing.inner_dmabuf = None;
+            existing.inner_dmabuf_release = None;
+            existing.inner_damage.clear();
         }
     }
 
@@ -1122,7 +1188,7 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for CompositorState {
                     id,
                     SurfaceUserData {
                         glass: Arc::new(GlassSurfaceState::default()),
-                        has_glass_role: AtomicBool::new(false),
+                        role: AtomicU8::new(SURFACE_ROLE_UNDERLAY),
                         pending: Mutex::new(PendingSurfaceState::default()),
                     },
                 );
@@ -1429,7 +1495,123 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                 }
                 drop(pending);
 
-                if !data.has_glass_role.load(Ordering::Relaxed) {
+                let role = data.role.load(Ordering::Acquire);
+                if role == SURFACE_ROLE_INNER_CONTENT {
+                    // 通过 z_glass_surface_v1.set_inner_surface 绑定的「玻璃夹层清晰内嵌图标层（uInnerContent）」
+                    let is_active = state
+                        .active_inner_surface
+                        .as_ref()
+                        .is_some_and(|s| s == resource);
+                    match next_buf {
+                        PendingBuffer::Attach(buf) => match buf.data::<WaylandBufferData>() {
+                            Some(WaylandBufferData::Shm(buf_data)) => {
+                                if is_active {
+                                    let hint = (buf_data.width as usize)
+                                        .saturating_mul(buf_data.height as usize)
+                                        .saturating_mul(4);
+                                    let scratch = state.pixel_pool.take(hint);
+                                    match buf_data.pool.copy_pixels_into(
+                                        buf_data.offset,
+                                        buf_data.stride,
+                                        buf_data.width as usize,
+                                        buf_data.height as usize,
+                                        scratch,
+                                    ) {
+                                        Ok(mut pixels) => {
+                                            if buf_data.format == wl_shm::Format::Xrgb8888 {
+                                                for px in pixels.as_chunks_mut::<4>().0 {
+                                                    px[3] = 255;
+                                                }
+                                            }
+                                            let shared = Arc::new(pixels);
+                                            state.inner_seq += 1;
+                                            state.inner_width = buf_data.width;
+                                            state.inner_height = buf_data.height;
+                                            state.inner_dmabuf = None;
+                                            state.inner_dmabuf_release = None;
+                                            if let Some(old) =
+                                                state.inner_bgra.replace(Arc::clone(&shared))
+                                            {
+                                                state.pixel_pool.recycle_arc(old);
+                                            }
+                                            state.inner_damage = buf_damage.clone();
+                                            if let Some(existing) = state.latest_frame.as_mut() {
+                                                existing.inner_seq = state.inner_seq;
+                                                existing.inner_width = state.inner_width;
+                                                existing.inner_height = state.inner_height;
+                                                existing.inner_dmabuf = None;
+                                                existing.inner_dmabuf_release = None;
+                                                if let Some(old) =
+                                                    existing.inner_bgra.replace(shared)
+                                                {
+                                                    state.pixel_pool.recycle_arc(old);
+                                                }
+                                                existing.inner_damage = buf_damage;
+                                            }
+                                        }
+                                        Err(ShmCopyError::TruncatedSigbus) => {
+                                            buf_data.pool.post_shm_error(
+                                                wl_shm::Error::InvalidFd,
+                                                "wl_shm backing file truncated during read (SIGBUS guarded)",
+                                            );
+                                        }
+                                        Err(ShmCopyError::InvalidBounds) => {
+                                            buf_data.pool.post_shm_error(
+                                                wl_shm::Error::InvalidStride,
+                                                "wl_shm buffer bounds or stride invalid",
+                                            );
+                                        }
+                                        Err(ShmCopyError::OutOfMemory) => {
+                                            eprintln!(
+                                                "[WaylandCompositor] warning: host OOM copying inner wl_shm ({}x{}); dropping frame gracefully",
+                                                buf_data.width, buf_data.height
+                                            );
+                                        }
+                                    }
+                                    if let Some(prev) = state.last_inner_shm_buffer.replace(buf) {
+                                        if prev.is_alive() {
+                                            prev.release();
+                                        }
+                                    }
+                                } else if buf.is_alive() {
+                                    buf.release();
+                                }
+                            }
+                            Some(WaylandBufferData::DmaBuf(dmabuf)) => {
+                                if is_active {
+                                    let dmabuf = Arc::clone(dmabuf);
+                                    let rel = Arc::new(DeferredWlBufferRelease::new(buf));
+                                    state.inner_seq += 1;
+                                    state.inner_width = dmabuf.width;
+                                    state.inner_height = dmabuf.height;
+                                    state.inner_dmabuf = Some(Arc::clone(&dmabuf));
+                                    state.inner_dmabuf_release = Some(Arc::clone(&rel));
+                                    state.inner_damage = buf_damage.clone();
+                                    if let Some(existing) = state.latest_frame.as_mut() {
+                                        existing.inner_seq = state.inner_seq;
+                                        existing.inner_width = state.inner_width;
+                                        existing.inner_height = state.inner_height;
+                                        existing.inner_dmabuf = Some(dmabuf);
+                                        existing.inner_dmabuf_release = Some(rel);
+                                        existing.inner_damage = buf_damage;
+                                    }
+                                } else if buf.is_alive() {
+                                    buf.release();
+                                }
+                            }
+                            Some(WaylandBufferData::Invalid) | None => {}
+                        },
+                        PendingBuffer::Detach => {
+                            if is_active {
+                                state.clear_inner_surface_state();
+                            }
+                        }
+                        PendingBuffer::Unchanged => {}
+                    }
+                    return;
+                }
+
+                if role == SURFACE_ROLE_UNDERLAY {
                     // 未绑定 z_glass_surface_v1 的 wl_surface 自动作为「底层可折射内容层（Underlay）」
                     match next_buf {
                         PendingBuffer::Attach(buf) => match buf.data::<WaylandBufferData>() {
@@ -1619,6 +1801,15 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                                 .underlay_dmabuf_release
                                                 .clone(),
                                             underlay_damage: state.underlay_damage.clone(),
+                                            inner_seq: state.inner_seq,
+                                            inner_width: state.inner_width,
+                                            inner_height: state.inner_height,
+                                            inner_bgra: state.inner_bgra.clone(),
+                                            inner_dmabuf: state.inner_dmabuf.clone(),
+                                            inner_dmabuf_release: state
+                                                .inner_dmabuf_release
+                                                .clone(),
+                                            inner_damage: state.inner_damage.clone(),
                                             glass_instances,
                                             sweep,
                                             damage_rects,
@@ -1627,6 +1818,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                         state.pixel_pool.recycle_arc(prev_frame.bgra_pixels);
                                         if let Some(u) = prev_frame.underlay_bgra {
                                             state.pixel_pool.recycle_arc(u);
+                                        }
+                                        if let Some(i) = prev_frame.inner_bgra {
+                                            state.pixel_pool.recycle_arc(i);
                                         }
                                     }
                                 }
@@ -1677,6 +1871,13 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                 underlay_dmabuf: state.underlay_dmabuf.clone(),
                                 underlay_dmabuf_release: state.underlay_dmabuf_release.clone(),
                                 underlay_damage: state.underlay_damage.clone(),
+                                inner_seq: state.inner_seq,
+                                inner_width: state.inner_width,
+                                inner_height: state.inner_height,
+                                inner_bgra: state.inner_bgra.clone(),
+                                inner_dmabuf: state.inner_dmabuf.clone(),
+                                inner_dmabuf_release: state.inner_dmabuf_release.clone(),
+                                inner_damage: state.inner_damage.clone(),
                                 glass_instances,
                                 sweep,
                                 damage_rects,
@@ -1684,6 +1885,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                 state.pixel_pool.recycle_arc(prev_frame.bgra_pixels);
                                 if let Some(u) = prev_frame.underlay_bgra {
                                     state.pixel_pool.recycle_arc(u);
+                                }
+                                if let Some(i) = prev_frame.inner_bgra {
+                                    state.pixel_pool.recycle_arc(i);
                                 }
                             }
                         }
@@ -1697,6 +1901,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                             state.pixel_pool.recycle_arc(prev_frame.bgra_pixels);
                             if let Some(u) = prev_frame.underlay_bgra {
                                 state.pixel_pool.recycle_arc(u);
+                            }
+                            if let Some(i) = prev_frame.inner_bgra {
+                                state.pixel_pool.recycle_arc(i);
                             }
                         }
                         if let Some(prev) = state.last_committed_shm_buffer.take() {
@@ -1720,6 +1927,13 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                             existing.underlay_dmabuf = state.underlay_dmabuf.clone();
                             existing.underlay_dmabuf_release = state.underlay_dmabuf_release.clone();
                             existing.underlay_damage = state.underlay_damage.clone();
+                            existing.inner_seq = state.inner_seq;
+                            existing.inner_width = state.inner_width;
+                            existing.inner_height = state.inner_height;
+                            existing.inner_bgra = state.inner_bgra.clone();
+                            existing.inner_dmabuf = state.inner_dmabuf.clone();
+                            existing.inner_dmabuf_release = state.inner_dmabuf_release.clone();
+                            existing.inner_damage = state.inner_damage.clone();
                             existing.glass_instances = glass_instances;
                             existing.sweep = sweep;
                             existing.damage_rects = damage_rects;
@@ -2272,18 +2486,26 @@ impl Dispatch<z_glass_shell_v1::ZGlassShellV1, ()> for CompositorState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         if let z_glass_shell_v1::Request::GetGlassSurface { id, surface } = request {
-            let (glass, already_bound) = match surface.data::<SurfaceUserData>() {
+            let (glass, conflict) = match surface.data::<SurfaceUserData>() {
                 Some(ud) => {
-                    let was_bound = ud.has_glass_role.swap(true, Ordering::AcqRel);
-                    (Arc::clone(&ud.glass), was_bound)
+                    let conflict = ud
+                        .role
+                        .compare_exchange(
+                            SURFACE_ROLE_UNDERLAY,
+                            SURFACE_ROLE_GLASS_OVERLAY,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err();
+                    (Arc::clone(&ud.glass), conflict)
                 }
                 None => (Arc::new(GlassSurfaceState::default()), false),
             };
             data_init.init(id, GlassSurfaceUserData { glass });
-            if already_bound {
+            if conflict {
                 resource.post_error(
                     0u32,
-                    "wl_surface already has a z_glass_surface_v1 role bound",
+                    "wl_surface already has a z_glass_surface_v1 or inner-content role bound",
                 );
             }
         }
@@ -2292,9 +2514,9 @@ impl Dispatch<z_glass_shell_v1::ZGlassShellV1, ()> for CompositorState {
 
 impl Dispatch<z_glass_surface_v1::ZGlassSurfaceV1, GlassSurfaceUserData> for CompositorState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
-        _resource: &z_glass_surface_v1::ZGlassSurfaceV1,
+        resource: &z_glass_surface_v1::ZGlassSurfaceV1,
         request: z_glass_surface_v1::Request,
         data: &GlassSurfaceUserData,
         _dhandle: &DisplayHandle,
@@ -2350,10 +2572,10 @@ impl Dispatch<z_glass_surface_v1::ZGlassSurfaceV1, GlassSurfaceUserData> for Com
                 light_radius,
                 light_strength,
             } => {
-                let material = if material_mode == 0 {
-                    GlassMaterial::Clear
-                } else {
-                    GlassMaterial::Tinted
+                let material = match material_mode {
+                    1 => GlassMaterial::Tinted,
+                    2 => GlassMaterial::Bezel,
+                    _ => GlassMaterial::Clear,
                 };
                 data.glass.set_last_pending_optics(
                     material,
@@ -2468,6 +2690,44 @@ impl Dispatch<z_glass_surface_v1::ZGlassSurfaceV1, GlassSurfaceUserData> for Com
                         unpack_rgba8(color3_rgba8),
                     ],
                 });
+            }
+            z_glass_surface_v1::Request::SetInnerSurface { surface } => match surface {
+                Some(surf) => {
+                    let role_conflict = match surf.data::<SurfaceUserData>() {
+                        Some(ud) => match ud.role.compare_exchange(
+                            SURFACE_ROLE_UNDERLAY,
+                            SURFACE_ROLE_INNER_CONTENT,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) | Err(SURFACE_ROLE_INNER_CONTENT) => false,
+                            Err(_) => true,
+                        },
+                        None => false,
+                    };
+                    if role_conflict {
+                        resource.post_error(
+                            0u32,
+                            "wl_surface already has z_glass_surface_v1 overlay role; cannot also be inner content",
+                        );
+                    } else {
+                        let same = state
+                            .active_inner_surface
+                            .as_ref()
+                            .is_some_and(|prev| prev == &surf);
+                        if !same {
+                            state.clear_inner_surface_state();
+                            state.active_inner_surface = Some(surf);
+                        }
+                    }
+                }
+                None => {
+                    state.active_inner_surface = None;
+                    state.clear_inner_surface_state();
+                }
+            },
+            z_glass_surface_v1::Request::SetLastInnerDepth { depth } => {
+                data.glass.set_last_pending_inner_depth(depth as f32);
             }
             z_glass_surface_v1::Request::Destroy => {}
             _ => {}
@@ -2609,7 +2869,7 @@ impl WaylandCompositorServer {
         dh.create_global::<CompositorState, wl_shm::WlShm, ()>(1, ());
         dh.create_global::<CompositorState, wl_output::WlOutput, ()>(2, ());
         dh.create_global::<CompositorState, wl_seat::WlSeat, ()>(5, ());
-        dh.create_global::<CompositorState, z_glass_shell_v1::ZGlassShellV1, ()>(3, ());
+        dh.create_global::<CompositorState, z_glass_shell_v1::ZGlassShellV1, ()>(4, ());
         if advertise_dmabuf {
             dh.create_global::<CompositorState, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()>(3, ());
         }
@@ -3443,5 +3703,191 @@ mod tests {
         assert_eq!(frame.height, 400);
         assert_eq!(frame.buffer_scale, 2);
         assert_eq!(frame.logical_size(), (320, 200));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wayland_v4_inner_surface_depth_and_role_exclusion() {
+        use harness_glass_protocol::client::{z_glass_shell_v1 as c_gshell, z_glass_surface_v1 as c_gsurf};
+        use std::os::unix::io::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer as c_buf, wl_compositor as c_comp, wl_registry as c_registry,
+            wl_shm as c_shm, wl_shm_pool as c_pool, wl_surface as c_surface,
+        };
+        use wayland_client::{Connection, Dispatch as CDispatch, Proxy, QueueHandle};
+
+        #[derive(Default)]
+        struct V4Client {
+            compositor: Option<c_comp::WlCompositor>,
+            shm: Option<c_shm::WlShm>,
+            glass_shell: Option<c_gshell::ZGlassShellV1>,
+        }
+        impl CDispatch<c_registry::WlRegistry, ()> for V4Client {
+            fn event(
+                state: &mut Self,
+                reg: &c_registry::WlRegistry,
+                ev: c_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let c_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    if interface == "wl_compositor" && state.compositor.is_none() {
+                        state.compositor = Some(reg.bind(name, version.min(4), qh, ()));
+                    } else if interface == "wl_shm" && state.shm.is_none() {
+                        state.shm = Some(reg.bind(name, 1, qh, ()));
+                    } else if interface == "z_glass_shell_v1" && state.glass_shell.is_none() {
+                        state.glass_shell = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
+                }
+            }
+        }
+        impl CDispatch<c_comp::WlCompositor, ()> for V4Client {
+            fn event(_: &mut Self, _: &c_comp::WlCompositor, _: c_comp::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_surface::WlSurface, ()> for V4Client {
+            fn event(_: &mut Self, _: &c_surface::WlSurface, _: c_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_shm::WlShm, ()> for V4Client {
+            fn event(_: &mut Self, _: &c_shm::WlShm, _: c_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_pool::WlShmPool, ()> for V4Client {
+            fn event(_: &mut Self, _: &c_pool::WlShmPool, _: c_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_buf::WlBuffer, ()> for V4Client {
+            fn event(_: &mut Self, _: &c_buf::WlBuffer, _: c_buf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_gshell::ZGlassShellV1, ()> for V4Client {
+            fn event(_: &mut Self, _: &c_gshell::ZGlassShellV1, _: c_gshell::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_gsurf::ZGlassSurfaceV1, ()> for V4Client {
+            fn event(_: &mut Self, _: &c_gsurf::ZGlassSurfaceV1, _: c_gsurf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("lg-wl-v4-")
+            .tempdir()
+            .expect("tempdir");
+        let mut server = WaylandCompositorServer::start(dir.path(), "wayland-v4-0", 320, 200)
+            .expect("start server");
+        let stream = UnixStream::connect(&server.socket_path).expect("connect");
+        let conn = Connection::from_socket(stream).expect("conn");
+        let mut eq = conn.new_event_queue::<V4Client>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = V4Client::default();
+
+        conn.flush().unwrap();
+        for _ in 0..10 {
+            server.poll_once().unwrap();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = eq.dispatch_pending(&mut client);
+            if client.compositor.is_some()
+                && client.shm.is_some()
+                && client.glass_shell.is_some()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let gs_global = client.glass_shell.as_ref().unwrap();
+        assert_eq!(gs_global.version(), 4, "z_glass_shell_v1 must negotiate v4");
+
+        let comp = client.compositor.as_ref().unwrap();
+        let shm = client.shm.as_ref().unwrap();
+        let inner_surf = comp.create_surface(&qh, ());
+        let overlay_surf = comp.create_surface(&qh, ());
+        let gsurf = gs_global.get_glass_surface(&overlay_surf, &qh, ());
+        gsurf.set_inner_surface(Some(&inner_surf));
+
+        let (w, h) = (160i32, 100i32);
+        let mut inner_bytes = vec![0u8; (w * h * 4) as usize];
+        inner_bytes[0..4].copy_from_slice(&[0x11, 0x22, 0xEE, 0xFF]);
+        let fd_in = make_memfd(&inner_bytes);
+        let pool_in = shm.create_pool(fd_in.as_fd(), w * h * 4, &qh, ());
+        let buf_in = pool_in.create_buffer(0, w, h, w * 4, c_shm::Format::Argb8888, &qh, ());
+        inner_surf.attach(Some(&buf_in), 0, 0);
+        inner_surf.commit();
+
+        let fd_ov = make_memfd(&vec![0u8; (w * h * 4) as usize]);
+        let pool_ov = shm.create_pool(fd_ov.as_fd(), w * h * 4, &qh, ());
+        let buf_ov = pool_ov.create_buffer(0, w, h, w * 4, c_shm::Format::Argb8888, &qh, ());
+        gsurf.clear_panels();
+        gsurf.add_panel(20.0, 20.0, 120.0, 60.0, 16.0, 3.0, 28.0, 32.0, 0xFFFFFF40, 1.1, 0.0, 12.0, 0.2);
+        gsurf.set_last_inner_depth(0.55);
+        overlay_surf.attach(Some(&buf_ov), 0, 0);
+        overlay_surf.commit();
+        conn.flush().unwrap();
+
+        for _ in 0..15 {
+            server.poll_once().unwrap();
+            if server.state.latest_frame.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let frame = server
+            .state
+            .latest_frame
+            .as_ref()
+            .expect("CommittedFrame must be recorded");
+        assert!(frame.inner_seq > 0, "inner_seq must advance after inner commit");
+        assert_eq!(frame.inner_width, 160);
+        assert_eq!(frame.inner_height, 100);
+        let inner_px = frame.inner_bgra.as_ref().expect("inner_bgra must be populated");
+        assert_eq!(&inner_px[0..4], &[0x11, 0x22, 0xEE, 0xFF]);
+        assert_eq!(frame.glass_instances.len(), 1);
+        let packed = frame.glass_instances[0].optics[0];
+        assert!(
+            (packed - 0.55).abs() < 0.01,
+            "inner_depth=0.55 must round-trip through wl_fixed into optics[0], got {packed}"
+        );
+
+        // 卸载夹层表面：set_inner_surface(None) 必须清空 latest_frame.inner_bgra
+        gsurf.set_inner_surface(None);
+        conn.flush().unwrap();
+        for _ in 0..10 {
+            server.poll_once().unwrap();
+            if server
+                .state
+                .latest_frame
+                .as_ref()
+                .is_some_and(|f| f.inner_bgra.is_none())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            server.state.latest_frame.as_ref().unwrap().inner_bgra.is_none(),
+            "set_inner_surface(None) must clear inner_bgra"
+        );
+
+        // 角色冲突：试图把已绑定 GlassOverlay 角色的 overlay_surf 绑定为 inner_surface 必须触发协议错误
+        gsurf.set_inner_surface(Some(&overlay_surf));
+        conn.flush().unwrap();
+        for _ in 0..10 {
+            server.poll_once().unwrap();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            if conn.protocol_error().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            conn.protocol_error().is_some(),
+            "binding overlay surface as inner_surface must raise Wayland protocol error"
+        );
     }
 }

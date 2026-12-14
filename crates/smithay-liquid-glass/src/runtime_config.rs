@@ -273,6 +273,8 @@ pub struct GlassRuntimeConfig {
     pub retained_layer_cache: bool,
     /// 清澈透镜 5-tap Catmull-Rom 锐化采样开关（`None` = 自动：桌面/均衡/软件默认开启，ARM TBDR 核显与 Live 低功耗档回退单次双线性以省带宽）
     pub sharp_bicubic: Option<bool>,
+    /// 全屏液态色波/波浪翻面附加动画总开关（默认 `false` 关闭，按需由 CLI / 环境变量 / UI 开关启用）
+    pub wave_effects_enabled: bool,
 }
 
 impl Default for GlassRuntimeConfig {
@@ -292,6 +294,7 @@ impl Default for GlassRuntimeConfig {
             dmabuf_mode: DmaBufMode::Auto,
             retained_layer_cache: true,
             sharp_bicubic: None,
+            wave_effects_enabled: false,
         }
     }
 }
@@ -353,6 +356,12 @@ impl GlassRuntimeConfig {
                 "1" | "true" | "on" => cfg.sharp_bicubic = Some(true),
                 _ => cfg.sharp_bicubic = None,
             }
+        }
+        if let Ok(v) = std::env::var("LIQUID_GLASS_WAVE_EFFECTS") {
+            cfg.wave_effects_enabled = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            );
         }
         cfg
     }
@@ -457,6 +466,7 @@ impl GlassRuntimeConfig {
             retained_layer_cache: self.retained_layer_cache,
             prefer_tbdr_dont_care: hw.is_arm_tbdr,
             use_sharp_bicubic,
+            wave_effects_enabled: self.wave_effects_enabled,
         }
     }
 }
@@ -478,6 +488,7 @@ pub struct ResolvedRuntimeConfig {
     pub retained_layer_cache: bool,
     pub prefer_tbdr_dont_care: bool,
     pub use_sharp_bicubic: bool,
+    pub wave_effects_enabled: bool,
 }
 
 #[cfg(unix)]

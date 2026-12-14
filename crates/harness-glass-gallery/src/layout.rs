@@ -113,6 +113,10 @@ pub struct Page3Layout {
     pub dlg1_modal: RectF,
     pub stage2: RectF,
     pub dlg2_modal: RectF,
+
+    pub c_carousel: RectF,
+    pub carousel_h: RectF,
+    pub carousel_v: RectF,
     pub content_bottom: f32,
 }
 
@@ -139,6 +143,8 @@ pub struct GalleryLayout {
     pub header_h: f32,
     pub header_compact: bool,
     pub nav_rects: [(GalleryPage, RectF, &'static str); 4],
+    pub theme_toggle_rect: RectF,
+    pub wave_toggle_rect: RectF,
     pub scroll_y: f32,
     pub content_height: f32,
     pub max_scroll: f32,
@@ -165,9 +171,10 @@ impl GalleryLayout {
         let stage_w = (vw - pad * 2.0).min(max_stage_w).max(600.0);
         let stage_x = ((vw - stage_w) * 0.5).floor();
 
-        let header_compact = vw < 1120.0;
+        let header_compact = vw < 1280.0;
         let header_h = if header_compact { 104.0 } else { 76.0 };
-        let nav_rects = Self::compute_nav_rects(stage_x, stage_w, header_compact);
+        let (nav_rects, theme_toggle_rect, wave_toggle_rect) =
+            Self::compute_header_rects(stage_x, stage_w, header_compact);
 
         // 先以 scroll = 0 计算文档自然高度，确定 max_scroll 并夹紧 scroll_y
         let p1_doc = Self::compute_page1(stage_x, stage_w, header_h, gap, 0.0);
@@ -204,6 +211,8 @@ impl GalleryLayout {
             header_h,
             header_compact,
             nav_rects,
+            theme_toggle_rect,
+            wave_toggle_rect,
             scroll_y,
             content_height,
             max_scroll,
@@ -230,28 +239,33 @@ impl GalleryLayout {
         r.y + r.h > self.header_h - 4.0 && r.y < self.viewport_h + 4.0
     }
 
-    fn compute_nav_rects(
+    fn compute_header_rects(
         stage_x: f32,
         stage_w: f32,
         compact: bool,
-    ) -> [(GalleryPage, RectF, &'static str); 4] {
+    ) -> ([(GalleryPage, RectF, &'static str); 4], RectF, RectF) {
         let items = [
-            (GalleryPage::Controls, "1 Controls (9)"),
+            (GalleryPage::Controls, "1 Controls (10)"),
             (GalleryPage::Overlays, "2 Overlays (7)"),
-            (GalleryPage::Surfaces, "3 Surfaces (4)"),
+            (GalleryPage::Surfaces, "3 Surfaces (5)"),
             (GalleryPage::Sweep, "4 Sweep & Gather"),
         ];
         if !compact {
-            let widths = [126.0f32, 126.0, 126.0, 132.0];
-            let nav_gap = 10.0;
-            let total_w: f32 = widths.iter().sum::<f32>() + nav_gap * 3.0;
+            let widths = [116.0f32, 116.0, 116.0, 126.0];
+            let theme_w = 86.0f32;
+            let wave_w = 96.0f32;
+            let nav_gap = 8.0f32;
+            let total_w: f32 = widths.iter().sum::<f32>() + theme_w + wave_w + nav_gap * 5.0;
             let mut x = stage_x + stage_w - total_w;
             let mut out = [(GalleryPage::Controls, RectF::new(0.0, 0.0, 0.0, 0.0), ""); 4];
             for i in 0..4 {
                 out[i] = (items[i].0, RectF::new(x, 24.0, widths[i], 34.0), items[i].1);
                 x += widths[i] + nav_gap;
             }
-            out
+            let theme_rect = RectF::new(x, 24.0, theme_w, 34.0);
+            x += theme_w + nav_gap;
+            let wave_rect = RectF::new(x, 24.0, wave_w, 34.0);
+            (out, theme_rect, wave_rect)
         } else {
             let nav_gap = 8.0;
             let pill_w = ((stage_w - nav_gap * 3.0) / 4.0).floor();
@@ -260,7 +274,13 @@ impl GalleryLayout {
                 let x = stage_x + i as f32 * (pill_w + nav_gap);
                 out[i] = (items[i].0, RectF::new(x, 60.0, pill_w, 34.0), items[i].1);
             }
-            out
+            let theme_w = 84.0f32;
+            let wave_w = 92.0f32;
+            let wave_x = stage_x + stage_w - wave_w;
+            let theme_x = wave_x - nav_gap - theme_w;
+            let theme_rect = RectF::new(theme_x, 14.0, theme_w, 30.0);
+            let wave_rect = RectF::new(wave_x, 14.0, wave_w, 30.0);
+            (out, theme_rect, wave_rect)
         }
     }
 
@@ -747,7 +767,34 @@ impl GalleryLayout {
             294.0,
         );
 
-        let bottom = (c_toast.y + c_toast.h).max(c_dlg.y + c_dlg.h);
+        let prev_bottom = (c_toast.y + c_toast.h).max(c_dlg.y + c_dlg.h);
+        let carousel_stacked = stage_w < 960.0;
+        let c_carousel_h = if carousel_stacked { 516.0 } else { 290.0 };
+        let c_carousel = RectF::new(stage_x, prev_bottom + gap, stage_w, c_carousel_h);
+
+        let (carousel_h, carousel_v) = if !carousel_stacked {
+            let avail = c_carousel.w - 40.0;
+            let cg_gap = 18.0;
+            let hw = ((avail - cg_gap) * 0.64).floor();
+            let vw_c = avail - cg_gap - hw;
+            (
+                RectF::new(c_carousel.x + 20.0, c_carousel.y + 56.0, hw, 214.0),
+                RectF::new(
+                    c_carousel.x + 20.0 + hw + cg_gap,
+                    c_carousel.y + 56.0,
+                    vw_c,
+                    214.0,
+                ),
+            )
+        } else {
+            let avail = c_carousel.w - 40.0;
+            (
+                RectF::new(c_carousel.x + 20.0, c_carousel.y + 56.0, avail, 214.0),
+                RectF::new(c_carousel.x + 20.0, c_carousel.y + 286.0, avail, 210.0),
+            )
+        };
+
+        let bottom = c_carousel.y + c_carousel.h;
         Page3Layout {
             c_cards,
             c_reel,
@@ -765,6 +812,9 @@ impl GalleryLayout {
             dlg1_modal,
             stage2,
             dlg2_modal,
+            c_carousel,
+            carousel_h,
+            carousel_v,
             content_bottom: bottom + scroll_y,
         }
     }
@@ -917,18 +967,26 @@ mod tests {
             ] {
                 let lay = GalleryLayout::compute(vw, vh, page, 0.0);
 
-                // 1. 导航栏 4 枚页签互不重叠且严格在视口内
-                for i in 0..4 {
-                    let r = lay.nav_rects[i].1;
-                    assert!(r.w > 80.0 && r.h > 24.0, "{vw}x{vh} nav[{i}] invalid size: {r:?}");
+                // 1. 导航栏 4 枚页签 + 主题/波浪切换胶囊共 6 枚互不重叠且严格在视口与页眉内
+                let header_pills = [
+                    lay.nav_rects[0].1,
+                    lay.nav_rects[1].1,
+                    lay.nav_rects[2].1,
+                    lay.nav_rects[3].1,
+                    lay.theme_toggle_rect,
+                    lay.wave_toggle_rect,
+                ];
+                for i in 0..header_pills.len() {
+                    let r = header_pills[i];
+                    assert!(r.w > 70.0 && r.h > 24.0, "{vw}x{vh} header[{i}] invalid size: {r:?}");
                     assert!(
-                        r.x >= 0.0 && r.x + r.w <= vw + 1.0,
-                        "{vw}x{vh} nav[{i}] out of viewport: {r:?}"
+                        r.x >= 0.0 && r.x + r.w <= vw + 1.0 && r.y >= 0.0 && r.y + r.h <= lay.header_h + 1.0,
+                        "{vw}x{vh} header[{i}] out of header bounds: {r:?}"
                     );
-                    for (j, &(_, other_r, _)) in lay.nav_rects.iter().enumerate().skip(i + 1) {
+                    for (j, &other_r) in header_pills.iter().enumerate().skip(i + 1) {
                         assert!(
                             !rects_overlap(r, other_r),
-                            "{vw}x{vh} nav[{i}] overlaps nav[{j}]"
+                            "{vw}x{vh} header[{i}] {r:?} overlaps header[{j}] {other_r:?}"
                         );
                     }
                 }
@@ -999,7 +1057,13 @@ mod tests {
                         assert!(rect_inside(lay.p2.inp_err, lay.p2.b2));
                     }
                     GalleryPage::Surfaces => {
-                        let cards = [lay.p3.c_cards, lay.p3.c_reel, lay.p3.c_toast, lay.p3.c_dlg];
+                        let cards = [
+                            lay.p3.c_cards,
+                            lay.p3.c_reel,
+                            lay.p3.c_toast,
+                            lay.p3.c_dlg,
+                            lay.p3.c_carousel,
+                        ];
                         for i in 0..cards.len() {
                             assert!(cards[i].w > 260.0 && cards[i].h > 180.0);
                             for j in (i + 1)..cards.len() {
@@ -1017,6 +1081,9 @@ mod tests {
                         assert!(!rects_overlap(lay.p3.dt_reel, lay.p3.time_reel));
                         assert!(rect_inside(lay.p3.dlg1_modal, lay.p3.stage1));
                         assert!(rect_inside(lay.p3.dlg2_modal, lay.p3.stage2));
+                        assert!(rect_inside(lay.p3.carousel_h, lay.p3.c_carousel));
+                        assert!(rect_inside(lay.p3.carousel_v, lay.p3.c_carousel));
+                        assert!(!rects_overlap(lay.p3.carousel_h, lay.p3.carousel_v));
                     }
                     GalleryPage::Sweep => {
                         let hero = lay.p4.hero;

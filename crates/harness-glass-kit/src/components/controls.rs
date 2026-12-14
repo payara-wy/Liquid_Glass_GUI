@@ -13,7 +13,8 @@ use tiny_skia::{Color, GradientStop, Point};
 
 use crate::canvas::{IconKind, KitPainter};
 use crate::physics::{
-    lerp, pressed_lens_style, smoothstep, velocity_stretch, Spring1D, PRESS_SPRING, TRAVEL_SPRING,
+    lerp, pressed_lens_style, smoothstep, velocity_stretch, GlassGlowState, PressLightState,
+    Spring1D, PRESS_SPRING, TRAVEL_SPRING,
 };
 use crate::theme::{
     contrast_ink_for_rgb, rgba_from_rgb, ControlSize, GlassFrameBuilder, LabelSide, Orientation,
@@ -55,6 +56,11 @@ pub struct GlassTabs {
     pub selected: usize,
     pub thumb_pos: Spring1D,
     pub press_spring: Spring1D,
+    /// 独立非对称按压内光（rise=0.24s/bounce=0.20 → fade=0.42s/zeta=1.0）
+    pub press_light: PressLightState,
+    /// 透镜落定至目标分段时的 `GLOW_BRIEF` 短促内闪
+    pub land_glow: GlassGlowState,
+    was_traveling: bool,
 }
 
 impl GlassTabs {
@@ -82,6 +88,9 @@ impl GlassTabs {
             selected,
             thumb_pos: Spring1D::new(selected as f32, TRAVEL_SPRING),
             press_spring: Spring1D::new(0.0, PRESS_SPRING),
+            press_light: PressLightState::new(),
+            land_glow: GlassGlowState::new(),
+            was_traveling: false,
         }
     }
 
@@ -92,6 +101,9 @@ impl GlassTabs {
 
     pub fn select(&mut self, idx: usize) {
         if idx < self.options.len() {
+            if self.selected != idx {
+                self.was_traveling = true;
+            }
             self.selected = idx;
             self.thumb_pos.set_target(idx as f32);
         }
@@ -99,12 +111,23 @@ impl GlassTabs {
 
     pub fn set_pressed(&mut self, pressed: bool) {
         self.press_spring.set_target(if pressed { 1.0 } else { 0.0 });
+        if pressed {
+            self.press_light.press_at(0.0, 0.0);
+        } else {
+            self.press_light.release();
+        }
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
         let a = self.thumb_pos.step(dt);
+        if self.was_traveling && !a {
+            self.was_traveling = false;
+            self.land_glow.trigger_brief();
+        }
         let b = self.press_spring.step(dt);
-        a || b
+        let c = self.press_light.step(dt);
+        let d = self.land_glow.step(dt);
+        a || b || c || d
     }
 
     fn paint_option(
@@ -116,15 +139,15 @@ impl GlassTabs {
         bold: bool,
         color: Color,
     ) {
-        let pm = if target_overlay {
-            &mut *frame.overlay
-        } else {
-            &mut *frame.underlay
-        };
         if let Some(ic) = opt.icon {
             if opt.label.is_empty() {
                 let (cx, cy) = seg.center();
-                KitPainter::draw_icon(pm, ic, cx, cy, fs * 1.05, color);
+                let icon_pm = if target_overlay {
+                    frame.icon_layer()
+                } else {
+                    &mut *frame.underlay
+                };
+                KitPainter::draw_icon(icon_pm, ic, cx, cy, fs * 1.05, color);
             } else {
                 let tw = frame.painter.measure_text_width(&opt.label, fs, bold);
                 let icon_sz = fs * 0.96;
@@ -132,9 +155,19 @@ impl GlassTabs {
                 let total = icon_sz + gap + tw;
                 let sx = seg.x + (seg.w - total) * 0.5;
                 let cy = seg.y + seg.h * 0.5;
-                KitPainter::draw_icon(pm, ic, sx + icon_sz * 0.5, cy, icon_sz, color);
+                let icon_pm = if target_overlay {
+                    frame.icon_layer()
+                } else {
+                    &mut *frame.underlay
+                };
+                KitPainter::draw_icon(icon_pm, ic, sx + icon_sz * 0.5, cy, icon_sz, color);
+                let text_pm = if target_overlay {
+                    &mut *frame.overlay
+                } else {
+                    &mut *frame.underlay
+                };
                 frame.painter.draw_text_left(
-                    pm,
+                    text_pm,
                     &opt.label,
                     sx + icon_sz + gap,
                     seg.y + (seg.h - fs * 1.18) * 0.5,
@@ -145,9 +178,14 @@ impl GlassTabs {
                 );
             }
         } else {
+            let text_pm = if target_overlay {
+                &mut *frame.overlay
+            } else {
+                &mut *frame.underlay
+            };
             frame
                 .painter
-                .draw_text_centered(pm, &opt.label, seg, fs, bold, color);
+                .draw_text_centered(text_pm, &opt.label, seg, fs, bold, color);
         }
     }
 
@@ -283,12 +321,32 @@ impl GlassTabs {
         style.corner_radius = thumb_r;
         style.corner_radii = [thumb_r; 4];
         style.bevel_ratio = 0.26;
+        let frost_alpha = (1.0 - press * 1.65).clamp(0.0, 1.0);
+        let pl = self.press_light.to_press_light_vec(thumb_rect.w, thumb_rect.h);
+        if pl[3] > 0.002 {
+            style.press_light = pl;
+        }
+        if self.land_glow.value > 0.002 || self.press_light.value() > 0.002 {
+            style.glow_amount = (0.28 * self.land_glow.value + 0.16 * self.press_light.value())
+                .clamp(0.0, 0.36);
+        }
+        if frost_alpha > 0.05
+            && self.selected < n
+            && self.options[self.selected].icon.is_some()
+            && frame.has_inner_layer()
+        {
+            style.inner_depth = 0.45;
+        }
         frame.push_glass(thumb_rect, style);
 
-        // 仅在静息磨砂胶囊态（frost_alpha > 0.05）于原分段位绘制完全同字号/同字重的清晰前景字，平滑衔接至透镜放大态
-        let frost_alpha = (1.0 - press * 1.65).clamp(0.0, 1.0);
+        // 仅在静息磨砂胶囊态（frost_alpha > 0.05）于原分段位绘制完全同字号/同字重的清晰前景字（图标入夹层、文字留顶层），平滑衔接至透镜放大态
         if frost_alpha > 0.05 && self.selected < n {
-            let fg = Color::from_rgba8(18, 22, 28, (frost_alpha * 244.0).round() as u8);
+            let a = (frost_alpha * 244.0).round() as u8;
+            let fg = if frame.palette.is_light() {
+                Color::from_rgba8(18, 22, 28, a)
+            } else {
+                Color::from_rgba8(245, 245, 247, a)
+            };
             Self::paint_option(
                 frame,
                 true,
@@ -504,6 +562,10 @@ pub struct GlassSlideToConfirm {
     pub shimmer_phase: f32,
     pub hint_phase: f32,
     pub press_spring: Spring1D,
+    /// 独立非对称按压内光（拖动时快升过冲、松手慢落熄灭）
+    pub press_light: PressLightState,
+    /// 确认成功瞬间短促辉光（`GLOW_BRIEF`）
+    pub confirm_glow: GlassGlowState,
     /// 轨道收缩弹簧（`Pending`/`Success` 时可收窄包裹）
     pub track_contract: Spring1D,
 }
@@ -533,6 +595,8 @@ impl GlassSlideToConfirm {
             shimmer_phase: 0.0,
             hint_phase: 0.0,
             press_spring: Spring1D::new(0.0, PRESS_SPRING),
+            press_light: PressLightState::new(),
+            confirm_glow: GlassGlowState::new(),
             track_contract: Spring1D::new(0.0, TRAVEL_SPRING),
         }
     }
@@ -549,15 +613,22 @@ impl GlassSlideToConfirm {
     }
 
     pub fn set_progress(&mut self, progress: f32, dragging: bool) {
+        let was_confirmed = self.confirmed;
         self.progress = progress.clamp(0.0, 1.0);
         self.dragging = dragging;
         if self.progress >= self.threshold && !dragging {
             self.confirmed = true;
             self.phase = SlidePhase::Success(0.35);
             self.track_contract.set_target(0.0);
+            if !was_confirmed {
+                self.confirm_glow.trigger_brief();
+            }
         } else if self.progress >= 0.98 {
             self.confirmed = true;
             self.phase = SlidePhase::Success(0.35);
+            if !was_confirmed {
+                self.confirm_glow.trigger_brief();
+            }
         } else {
             self.confirmed = false;
             self.phase = if dragging {
@@ -567,6 +638,13 @@ impl GlassSlideToConfirm {
             };
         }
         self.press_spring.set_target(if dragging { 1.0 } else { 0.0 });
+        if dragging {
+            if !self.press_light.held {
+                self.press_light.press_at(0.0, 0.0);
+            }
+        } else {
+            self.press_light.release();
+        }
     }
 
     pub fn set_pending(&mut self, t: f32) {
@@ -576,6 +654,7 @@ impl GlassSlideToConfirm {
         self.phase = SlidePhase::Pending(t);
         self.track_contract.snap(1.0);
         self.press_spring.snap(0.0);
+        self.press_light.release();
     }
 
     pub fn set_error(&mut self) {
@@ -585,6 +664,7 @@ impl GlassSlideToConfirm {
         self.phase = SlidePhase::Error(0.0);
         self.track_contract.set_target(0.0);
         self.press_spring.set_target(0.0);
+        self.press_light.release();
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
@@ -592,6 +672,8 @@ impl GlassSlideToConfirm {
         self.hint_phase = (self.hint_phase + dt * 0.35) % 1.0;
         let a = self.press_spring.step(dt);
         let b = self.track_contract.step(dt);
+        let c = self.press_light.step(dt);
+        let d = self.confirm_glow.step(dt);
 
         match self.phase {
             SlidePhase::Pending(t) => {
@@ -600,6 +682,7 @@ impl GlassSlideToConfirm {
                     self.phase = SlidePhase::Success(0.0);
                     self.confirmed = true;
                     self.track_contract.set_target(0.0);
+                    self.confirm_glow.trigger_brief();
                 } else {
                     self.phase = SlidePhase::Pending(next);
                 }
@@ -614,7 +697,7 @@ impl GlassSlideToConfirm {
                 } else {
                     self.phase = SlidePhase::Success(next);
                 }
-                return next < 0.6 || self.reset_after_sec > 0.0;
+                return next < 0.6 || self.reset_after_sec > 0.0 || c || d;
             }
             SlidePhase::Error(t) => {
                 self.phase = SlidePhase::Error(t + dt);
@@ -626,7 +709,7 @@ impl GlassSlideToConfirm {
                 }
             }
         }
-        a || b || !self.confirmed
+        a || b || c || d || !self.confirmed
     }
 
     pub fn render(&self, frame: &mut GlassFrameBuilder) {
@@ -821,13 +904,14 @@ impl GlassSlideToConfirm {
         let cy = track_rect.y + track_rect.h * 0.5;
         let thumb_rect = RectF::new(cx - tw * 0.5, cy - th * 0.5, tw, th);
 
+        let sx = 1.0 + 0.08 * press;
         let mut style = pressed_lens_style(
             thumb_rect.h,
             press,
             if self.confirmed { 0.32 } else { 0.92 },
             0.09,
             frame.palette.is_light(),
-            [1.0 + 0.08 * press, 1.0 - 0.04 * press],
+            [sx, 1.0 / sx.sqrt()],
         );
         if self.mirror && press > 0.25 {
             // 真实镜面边缘光学：不画伪造彩色描边，而是增强玻璃边缘折射、RGB 色散、菲涅尔高光与暖焦散，
@@ -838,6 +922,17 @@ impl GlassSlideToConfirm {
             style.caustic_strength = 0.16;
             style.saturation = 1.24;
         }
+        let pl = self.press_light.to_press_light_vec(thumb_rect.w, thumb_rect.h);
+        if pl[3] > 0.002 {
+            style.press_light = pl;
+        }
+        if self.confirm_glow.value > 0.002 || self.press_light.value() > 0.002 {
+            style.glow_amount = (0.32 * self.confirm_glow.value + 0.16 * self.press_light.value())
+                .clamp(0.0, 0.42);
+        }
+        if frame.has_inner_layer() {
+            style.inner_depth = 0.44;
+        }
         frame.push_glass(thumb_rect, style);
 
         match self.phase {
@@ -845,7 +940,7 @@ impl GlassSlideToConfirm {
                 let srgb = self.fill_rgb.unwrap_or(frame.palette.accent_green);
                 let check_p = smoothstep(0.0, 0.30, t.max(0.30));
                 KitPainter::draw_check_animated(
-                    frame.overlay,
+                    frame.icon_layer(),
                     cx,
                     cy,
                     16.0,
@@ -855,19 +950,23 @@ impl GlassSlideToConfirm {
             }
             _ => {
                 let icon_col = if press < 0.45 {
-                    Color::from_rgba8(18, 22, 28, 242)
+                    if frame.palette.is_light() {
+                        Color::from_rgba8(18, 22, 28, 242)
+                    } else {
+                        Color::from_rgba8(242, 245, 250, 242)
+                    }
                 } else if self.fill {
                     contrast_ink_for_rgb(fill_rgb, 248)
                 } else {
                     frame.palette.ink_primary
                 };
-                KitPainter::draw_icon(frame.overlay, self.icon, cx, cy, 16.0, icon_col);
+                KitPainter::draw_icon(frame.icon_layer(), self.icon, cx, cy, 16.0, icon_col);
             }
         }
     }
 }
 
-/// #8 `GlassSlider` / `RangeSlider` — 标题/数值、两端图标、四尺寸 sm/md/lg/xl、按压绽放宽幅水晶透镜
+/// #8 `GlassSlider` / `RangeSlider` — 标题/滚筒数值 (`GlassCounter`)、两端图标、四尺寸 sm/md/lg/xl、按压绽放宽幅水晶透镜
 #[derive(Debug, Clone)]
 pub struct GlassSlider {
     pub rect: RectF,
@@ -886,7 +985,7 @@ pub struct GlassSlider {
     pub accent_rgb: [f32; 3],
     /// 静息磨砂覆盖度 `0..1`（默认 1.0 白胶囊；0.0 恒常清澈玻璃）
     pub rest_frost: f32,
-    /// 按压透镜缩放（0.57..1.0，默认 1.0）
+    /// 按压透镜缩放（0.57..1.0，默认 1.0；对齐 v3.2.9 `lensScale`）
     pub lens_scale: f32,
     pub refraction: f32,
     pub dispersion: f32,
@@ -897,10 +996,14 @@ pub struct GlassSlider {
     pub press_spring: Spring1D,
     pub start_press_spring: Spring1D,
     pub velocity: f32,
+    /// v3.4.8 滚筒数值计数器（`follow = true`：拖动增大向上滚、减小向下滚并带 `carried` 续转）
+    pub value_counter: super::counter::GlassCounter,
 }
 
 impl GlassSlider {
     pub fn single(rect: RectF, value: f32, accent_rgb: [f32; 3]) -> Self {
+        let clamped = value.clamp(0.0, 1.0);
+        let init_disp = (clamped * 100.0).round() as i32;
         Self {
             rect,
             label: String::new(),
@@ -911,12 +1014,12 @@ impl GlassSlider {
             size: ControlSize::Sm,
             start_icon: None,
             end_icon: None,
-            value: value.clamp(0.0, 1.0),
+            value: clamped,
             range_start: None,
             accent_rgb,
             rest_frost: 0.96,
             lens_scale: 1.0,
-            refraction: 26.0,
+            refraction: 37.0,
             dispersion: 0.12,
             rim_intensity: 0.55,
             magnification: 0.26,
@@ -925,6 +1028,7 @@ impl GlassSlider {
             press_spring: Spring1D::new(0.0, PRESS_SPRING),
             start_press_spring: Spring1D::new(0.0, PRESS_SPRING),
             velocity: 0.0,
+            value_counter: super::counter::GlassCounter::new(init_disp, true),
         }
     }
 
@@ -937,6 +1041,7 @@ impl GlassSlider {
     pub fn with_label(mut self, label: impl Into<String>, show_value: bool) -> Self {
         self.label = label.into();
         self.show_value = show_value;
+        self.value_counter.snap(self.display_value().round() as i32);
         self
     }
 
@@ -951,6 +1056,11 @@ impl GlassSlider {
         self
     }
 
+    pub fn with_lens_scale(mut self, lens_scale: f32) -> Self {
+        self.lens_scale = lens_scale.clamp(0.57, 1.0);
+        self
+    }
+
     pub fn set_pressed(&mut self, pressed: bool) {
         self.pressed_primary = pressed;
         self.press_spring.set_target(if pressed { 1.0 } else { 0.0 });
@@ -962,6 +1072,8 @@ impl GlassSlider {
             self.velocity = (clamped - self.value) * self.rect.w / dt;
         }
         self.value = clamped;
+        self.value_counter
+            .set_value(self.display_value().round() as i32);
     }
 
     pub fn display_value(&self) -> f32 {
@@ -976,8 +1088,9 @@ impl GlassSlider {
     pub fn step(&mut self, dt: f32) -> bool {
         let a = self.press_spring.step(dt);
         let b = self.start_press_spring.step(dt);
+        let c = self.value_counter.step(dt);
         self.velocity *= (-dt * 12.0).exp();
-        a || b || self.velocity.abs() > 1.0
+        a || b || c || self.velocity.abs() > 1.0
     }
 
     pub fn render(&self, frame: &mut GlassFrameBuilder) {
@@ -990,25 +1103,39 @@ impl GlassSlider {
                     &self.label,
                     self.rect.x,
                     hy,
-                    self.rect.w - 48.0,
+                    self.rect.w - 52.0,
                     12.5,
                     true,
                     frame.palette.ink_primary,
                 );
             }
             if self.show_value {
-                let vtxt = format!("{}", self.display_value().round() as i32);
-                let vw = frame.painter.measure_text_width(&vtxt, 12.5, true);
-                frame.painter.draw_text_left(
-                    frame.overlay,
-                    &vtxt,
-                    self.rect.x + self.rect.w - vw,
-                    hy,
-                    vw + 8.0,
-                    12.5,
-                    true,
-                    frame.palette.ink_secondary,
-                );
+                if self.value_counter.is_animating()
+                    || self.value_counter.value == self.display_value().round() as i32
+                {
+                    let _ = self.value_counter.render_right_aligned(
+                        frame.painter,
+                        frame.overlay,
+                        self.rect.x + self.rect.w,
+                        hy - 2.0,
+                        12.5,
+                        true,
+                        frame.palette.ink_secondary,
+                    );
+                } else {
+                    let vtxt = format!("{}", self.display_value().round() as i32);
+                    let vw = frame.painter.measure_text_width(&vtxt, 12.5, true);
+                    frame.painter.draw_text_left(
+                        frame.overlay,
+                        &vtxt,
+                        self.rect.x + self.rect.w - vw,
+                        hy,
+                        vw + 8.0,
+                        12.5,
+                        true,
+                        frame.palette.ink_secondary,
+                    );
+                }
             }
         }
 
@@ -1390,7 +1517,9 @@ impl GlassCheckbox {
         };
         let box_rgb = self.color.unwrap_or(frame.palette.accent_blue);
 
-        // 1. 勾选底色与自绘白色对勾均绘制于 Underlay（与玻璃帽外缘紧贴防双环白边），让清澈水晶帽平滑折射底色与对勾！
+        // 1. 勾选底色绘制于 Underlay；勾选白勾在启用「玻璃夹层」时嵌入 uInnerContent（depth=0.42），
+        // 保持底色折射、白勾清晰悬于玻璃内部并由顶层菲涅尔高光轻覆！
+        let use_inner = frame.has_inner_layer();
         if chk > 0.02 {
             let inner = r.inset(0.25, 0.25);
             let alpha = ((if self.disabled { 135.0 } else { 248.0 }) * chk).round() as u8;
@@ -1401,8 +1530,12 @@ impl GlassCheckbox {
                 rgba_from_rgb(box_rgb, alpha),
             );
             let (cx, cy) = r.center();
+            let check_target: &mut tiny_skia::Pixmap = match frame.inner.as_deref_mut() {
+                Some(ipx) => ipx,
+                None => frame.underlay,
+            };
             KitPainter::draw_check_animated(
-                frame.underlay,
+                check_target,
                 cx,
                 cy,
                 r.w * 0.58,
@@ -1439,6 +1572,9 @@ impl GlassCheckbox {
         style.caustic_strength = 0.05;
         style.shadow_bleed_px = 12.0;
         style.shadow_alpha = 0.10;
+        if chk > 0.02 && use_inner {
+            style.inner_depth = 0.42;
+        }
         if chk > 0.5 {
             style.outline_rgba = [0.0, 0.0, 0.0, 0.0];
             style.outline_width_px = 0.0;

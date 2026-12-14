@@ -5,11 +5,12 @@
     Atomic liquid glass geometry, metaball morph, and sweep wave protocol for Wayland surfaces.
   </copyright>
 
-  <interface name="z_glass_shell_v1" version="3">
+  <interface name="z_glass_shell_v1" version="4">
     <description summary="Factory for attaching liquid glass panels to wl_surfaces">
       Allows a trusted shell client to declare full physical liquid glass controls
-      (clear/tinted, SDF droplets, liquid necks, lens magnification, and wave sweeps)
-      composited directly over the shared Vulkan backdrop on wl_surface.commit.
+      (clear/tinted/bezel, embedded glass-sandwich inner content layer, SDF droplets,
+      liquid necks, lens magnification, and wave sweeps) composited directly over
+      the shared Vulkan backdrop on wl_surface.commit.
     </description>
 
     <request name="destroy" type="destructor"/>
@@ -20,7 +21,7 @@
     </request>
   </interface>
 
-  <interface name="z_glass_surface_v1" version="3">
+  <interface name="z_glass_surface_v1" version="4">
     <description summary="Double-buffered liquid glass panel list for a wl_surface">
       Pending panels and wave parameters are staged via clear_panels / add_panel /
       set_last_* / add_last_droplet / set_sweep_wave and applied atomically on
@@ -52,7 +53,7 @@
 
     <request name="set_last_optics" since="2">
       <description summary="Attach physical crystal optics and press light to the most recently appended pending panel"/>
-      <arg name="material_mode" type="uint" summary="0 = clear refracting crystal, 1 = tinted solid glass"/>
+      <arg name="material_mode" type="uint" summary="0 = clear refracting crystal, 1 = tinted glass, 2 = Glisse bezel crystal"/>
       <arg name="dispersion" type="fixed"/>
       <arg name="bevel_ratio" type="fixed"/>
       <arg name="press_amount" type="fixed"/>
@@ -112,7 +113,7 @@
     <request name="set_sweep_wave" since="3">
       <description summary="Configure a full-screen 4-color refractive distortion wave or page-gather ripple transition (GlassSweep / GlassGather)"/>
       <arg name="active" type="uint"/>
-      <arg name="origin_mode" type="uint" summary="0=top, 1=bottom, 2=left, 3=right, 4=center, 5=gather"/>
+      <arg name="origin_mode" type="uint" summary="Low byte: 0=top, 1=bottom, 2=left, 3=right, 4=center, 5=gather; bit 0x100 = light surface mode"/>
       <arg name="origin_x" type="fixed"/>
       <arg name="origin_y" type="fixed"/>
       <arg name="progress" type="fixed"/>
@@ -121,6 +122,16 @@
       <arg name="color1_rgba8" type="uint"/>
       <arg name="color2_rgba8" type="uint"/>
       <arg name="color3_rgba8" type="uint"/>
+    </request>
+
+    <request name="set_inner_surface" since="4">
+      <description summary="Bind a dedicated full-resolution transparent wl_surface as the glass-sandwich embedded inner content layer (uInnerContent), bypassing the 13-tap blur mip pyramid"/>
+      <arg name="surface" type="object" interface="wl_surface" allow-null="true"/>
+    </request>
+
+    <request name="set_last_inner_depth" since="4">
+      <description summary="Set embedded glass-sandwich optical depth factor k in [0.0, 0.95] (typically 0.3..0.7) for the most recently appended pending panel"/>
+      <arg name="depth" type="fixed"/>
     </request>
   </interface>
 </protocol>

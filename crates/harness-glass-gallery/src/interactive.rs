@@ -5,14 +5,15 @@
 //! - 一旦用户点击或拖拽任意组件，该组件立即平滑切换为真实鼠标手势接管，松手后沿解析弹簧/惯性曲线自然落定。
 
 use harness_glass_kit::{
-    AccordionVariant, ActionPhase, ButtonGroupEntry, ButtonVariant, CardPreset, CheckboxShape,
-    ControlSize, DateReelMode, DropdownItem, DropdownOpening, GlassAccordion, GlassActionButton,
-    GlassBadge, GlassButton, GlassButtonGroup, GlassCard, GlassCheckbox, GlassDateReel,
-    GlassDialog, GlassDropdownMenu, GlassGather, GlassInput, GlassMenu, GlassPalette, GlassPopover,
-    GlassSearch, GlassSelect, GlassSlideToConfirm, GlassSlider, GlassSweep, GlassSwitch, GlassTabs,
-    GlassTempo, GlassThemeMode, GlassToast, GlassToaster, IconKind, IconPosition, InputAdornment,
-    LabelSide, MenuEntry, Orientation, PopoverAction, PopupFrom, PopupSide, RectF, SearchLayer,
-    SelectOption, SlidePhase, SweepOrigin, SweepPalettePreset, TabOption, ToastKind,
+    AccordionVariant, ActionPhase, ButtonGroupEntry, ButtonVariant, CardPreset, CarouselHit,
+    CarouselSlide, CheckboxShape, ControlSize, DateReelMode, DropdownItem, DropdownOpening,
+    GlassAccordion, GlassActionButton, GlassBadge, GlassButton, GlassButtonGroup, GlassCard,
+    GlassCarousel, GlassCheckbox, GlassCounter, GlassDateReel, GlassDialog, GlassDropdownMenu,
+    GlassGather, GlassInput, GlassMenu, GlassPalette, GlassPopover, GlassSearch, GlassSelect,
+    GlassSlideToConfirm, GlassSlider, GlassSweep, GlassSwitch, GlassTabs, GlassTempo,
+    GlassThemeMode, GlassToast, GlassToaster, IconKind, IconPosition, InputAdornment, LabelSide,
+    MenuEntry, Orientation, PopoverAction, PopupFrom, PopupSide, RectF, SearchLayer, SelectOption,
+    SlidePhase, SweepOrigin, SweepPalettePreset, TabOption, ToastKind,
 };
 
 use crate::layout::GalleryLayout;
@@ -58,12 +59,24 @@ enum ActiveDrag {
         velocity_rows_s: f32,
         moved: bool,
     },
-    ButtonPress { id: u8 },
+    Carousel {
+        which: u8, // 0 = horizontal, 1 = vertical
+        start_x: f32,
+        start_y: f32,
+        start_pos: f32,
+        moved: bool,
+        hit_slide: Option<usize>,
+    },
+    ButtonPress {
+        id: u8,
+        start_x: f32,
+        start_y: f32,
+    },
 }
 
 /// 贯穿 4 个演示页面的完整真实组件状态容器
 pub struct GalleryStage {
-    // --- Page 1: Controls (#1..#6, #8..#10) ---
+    // --- Page 1: Controls (#1..#6, #8..#10, #22) ---
     pub tint_btns: Vec<GlassButton>,
     pub row2_btns: Vec<GlassButton>, // Play, Next, Save, Auto Ink, Pressed
     pub coh_l: GlassButton,
@@ -83,6 +96,7 @@ pub struct GalleryStage {
     pub tabs_move: GlassTabs,
     pub tabs_move_user: bool,
     pub tabs_v: GlassTabs,
+    pub p1_tabs_counter: GlassCounter,
 
     pub badges: [GlassBadge; 3],
     pub badge_paused: [bool; 4], // 0..3 = b1..b3, 3 = k_badge
@@ -136,7 +150,7 @@ pub struct GalleryStage {
     pub acc_pills: GlassAccordion,
     pub acc_tiles: GlassAccordion,
 
-    // --- Page 3: Surfaces (#7, #17, #19, #20) ---
+    // --- Page 3: Surfaces (#7, #17, #19, #20, #23) ---
     pub card_weather: GlassCard,
     pub card_activity: GlassCard,
     pub card_batteries: GlassCard,
@@ -147,6 +161,8 @@ pub struct GalleryStage {
     pub toaster_expanded: GlassToaster,
     pub dlg1: GlassDialog,
     pub dlg2: GlassDialog,
+    pub carousel_h: GlassCarousel,
+    pub carousel_v: GlassCarousel,
 
     // --- Page 4: Sweep & Gather (#21 + Stage widgets) ---
     pub p4_now_playing: GlassCard,
@@ -452,7 +468,8 @@ impl GalleryStage {
             RectF::new(cc.x + 24.0, cc.y + 114.0, 394.0, 34.0),
             0.56,
             palette.accent_orange,
-        );
+        )
+        .with_lens_scale(0.84);
         sl_held.press_spring.snap(1.0);
         let mut sl_range = GlassSlider::range(
             RectF::new(cc.x + 24.0, cc.y + 156.0, 394.0, 32.0),
@@ -502,7 +519,7 @@ impl GalleryStage {
         let mut k_sw = GlassSwitch::new(RectF::new(strip.x + 1134.0, strip.y + 110.0, 82.0, 40.0), true);
         k_sw.press_spring.snap(0.95);
         let mut k_badge = GlassBadge::new(
-            "1:1 PARITY 21/21",
+            "1:1 PARITY 23/23",
             RectF::new(strip.x + 1236.0, strip.y + 115.0, 108.0, 30.0),
         );
         k_badge.text_rgb = Some([1.0, 1.0, 1.0]);
@@ -805,6 +822,73 @@ impl GalleryStage {
         .with_icon(IconKind::Warning)
         .with_three_stacked_actions("Discard Changes");
 
+        let p1_tabs_counter = GlassCounter::new(120, true).with_affixes("", " Hz");
+
+        let carousel_h = GlassCarousel::new(
+            RectF::new(56.0, 948.0, 840.0, 214.0),
+            vec![
+                CarouselSlide {
+                    title: "Glisse Bezel Edge".into(),
+                    subtitle: "Edge glass pulls & bends passing slides".into(),
+                    tag: "BEZEL OPTICS".into(),
+                    accent_rgb: [0.06, 0.65, 0.91],
+                    accent_secondary: [0.39, 0.40, 0.95],
+                },
+                CarouselSlide {
+                    title: "7-Tap Dispersion".into(),
+                    subtitle: "Continuous spectral prism across curved rims".into(),
+                    tag: "SPECTRAL PRISM".into(),
+                    accent_rgb: [0.98, 0.45, 0.09],
+                    accent_secondary: [0.93, 0.28, 0.60],
+                },
+                CarouselSlide {
+                    title: "MIRROR Rim Light".into(),
+                    subtitle: "Real-time backdrop mip bounce along edges".into(),
+                    tag: "VULKAN 1.3".into(),
+                    accent_rgb: [0.06, 0.73, 0.51],
+                    accent_secondary: [0.05, 0.58, 0.53],
+                },
+                CarouselSlide {
+                    title: "Budding Controls".into(),
+                    subtitle: "SDF droplet buds off dot pill on arrival".into(),
+                    tag: "5 RAD/S GLIDE".into(),
+                    accent_rgb: [0.55, 0.36, 0.96],
+                    accent_secondary: [0.23, 0.51, 0.96],
+                },
+            ],
+        )
+        .with_orientation(Orientation::Horizontal)
+        .with_bend(true);
+
+        let carousel_v = GlassCarousel::new(
+            RectF::new(914.0, 948.0, 470.0, 214.0),
+            vec![
+                CarouselSlide {
+                    title: "Vertical Rail".into(),
+                    subtitle: "Top & bottom Bezel lenses".into(),
+                    tag: "VERTICAL".into(),
+                    accent_rgb: [0.23, 0.51, 0.96],
+                    accent_secondary: [0.06, 0.73, 0.51],
+                },
+                CarouselSlide {
+                    title: "Critical Glide".into(),
+                    subtitle: "w = 5 rad/s, zeta = 1.0".into(),
+                    tag: "KINEMATICS".into(),
+                    accent_rgb: [0.93, 0.28, 0.60],
+                    accent_secondary: [0.55, 0.36, 0.96],
+                },
+                CarouselSlide {
+                    title: "Rubber Overdrag".into(),
+                    subtitle: "iOS hyperbolic resistance 0.55".into(),
+                    tag: "DRAG".into(),
+                    accent_rgb: [0.96, 0.62, 0.04],
+                    accent_secondary: [0.94, 0.27, 0.27],
+                },
+            ],
+        )
+        .with_orientation(Orientation::Vertical)
+        .with_bend(true);
+
         // --- Page 4: Sweep & Gather ---
         let p4_now_playing =
             GlassCard::new(CardPreset::NowPlaying, RectF::new(96.0, 150.0, 360.0, 186.0));
@@ -854,6 +938,7 @@ impl GalleryStage {
             tabs_move,
             tabs_move_user: false,
             tabs_v,
+            p1_tabs_counter,
             badges: [b1, b2, b3],
             badge_paused: [false; 4],
             slide_fill,
@@ -907,6 +992,8 @@ impl GalleryStage {
             toaster_expanded,
             dlg1,
             dlg2,
+            carousel_h,
+            carousel_v,
             p4_now_playing,
             p4_schedule,
             p4_reel,
@@ -1064,6 +1151,8 @@ impl GalleryStage {
         self.dlg1.modal_rect = p3.dlg1_modal;
         self.dlg2.scrim_rect = p3.stage2;
         self.dlg2.modal_rect = p3.dlg2_modal;
+        self.carousel_h.rect = p3.carousel_h;
+        self.carousel_v.rect = p3.carousel_v;
 
         // --- Page 4: Sweep & Gather ---
         let p4 = &layout.p4;
@@ -1138,7 +1227,7 @@ impl GalleryStage {
         self.p4_tabs.thumb_pos.snap(p4_sel as f32);
     }
 
-    /// 触发 Page 4 实时 Pass 5 色波或 Page Gather 动画（波源坐标自适应当前视口尺寸）
+    /// 触发 Page 4 实时 Pass 5 色波或 Page Gather 动画（含 v3.4.9–3.4.10 发波前 0.50s 整边 / 0.25s 中心环聚拢）
     pub fn trigger_page4_wave(&mut self, origin_px: Option<[f32; 2]>, sweep: &mut SweepControlRef<'_>) {
         self.p4_live_playing = true;
         if *sweep.gather_mode {
@@ -1155,7 +1244,7 @@ impl GalleryStage {
                 SweepOrigin::Center => [self.viewport_w * 0.5, self.viewport_h * 0.5],
             });
             self.p4_live_sweep = GlassSweep::new(*sweep.origin, pt, *sweep.palette);
-            self.p4_live_sweep.trigger(*sweep.origin, pt);
+            self.p4_live_sweep.trigger_with_gather(*sweep.origin, pt);
             *sweep.progress = 0.0;
         }
     }
@@ -1526,7 +1615,84 @@ impl GalleryStage {
                 upd.needs_anim = true;
                 return upd;
             }
-            ActiveDrag::ButtonPress { .. } | ActiveDrag::None => {}
+            ActiveDrag::Carousel {
+                which,
+                start_x,
+                start_y,
+                start_pos,
+                moved,
+                hit_slide,
+            } => {
+                let delta = if which == 0 { x - start_x } else { y - start_y };
+                let now_moved = moved || delta.abs() > 4.0;
+                if now_moved {
+                    let car = if which == 0 {
+                        &mut self.carousel_h
+                    } else {
+                        &mut self.carousel_v
+                    };
+                    car.drag_by_pixels(start_pos, delta);
+                    self.active_drag = ActiveDrag::Carousel {
+                        which,
+                        start_x,
+                        start_y,
+                        start_pos,
+                        moved: true,
+                        hit_slide,
+                    };
+                    upd.dynamic_dirty = true;
+                    upd.needs_anim = true;
+                }
+                return upd;
+            }
+            ActiveDrag::ButtonPress {
+                id,
+                start_x,
+                start_y,
+            } => {
+                let dx = x - start_x;
+                let dy = y - start_y;
+                match id {
+                    0..=4 => {
+                        if let Some(b) = self.tint_btns.get_mut(id as usize) {
+                            b.set_drag_delta(dx, dy);
+                            upd.static_dirty = true;
+                            upd.needs_anim = true;
+                        }
+                    }
+                    5..=9 => {
+                        if let Some(b) = self.row2_btns.get_mut((id - 5) as usize) {
+                            b.set_drag_delta(dx, dy);
+                            upd.static_dirty = true;
+                            upd.needs_anim = true;
+                        }
+                    }
+                    10 => {
+                        self.coh_l.set_drag_delta(dx, dy);
+                        upd.static_dirty = true;
+                        upd.needs_anim = true;
+                    }
+                    11 => {
+                        self.coh_r.set_drag_delta(dx, dy);
+                        upd.static_dirty = true;
+                        upd.needs_anim = true;
+                    }
+                    12 => {
+                        self.k_btn_user = true;
+                        self.k_btn.set_drag_delta(dx, dy);
+                        upd.dynamic_dirty = true;
+                        upd.needs_anim = true;
+                    }
+                    15 => {
+                        self.p4_trigger_btn.set_drag_delta(dx, dy);
+                        upd.static_dirty = true;
+                        upd.needs_anim = true;
+                    }
+                    _ => {}
+                }
+                return upd;
+            }
+            ActiveDrag::None => {}
         }
 
         // 2. 悬停反馈（仅在悬停状态实际变化时标记脏区，避免多余静态重绘）
@@ -1769,7 +1935,26 @@ impl GalleryStage {
                     }
                     upd.needs_anim = true;
                 }
-                ActiveDrag::ButtonPress { id } => {
+                ActiveDrag::Carousel {
+                    which,
+                    moved,
+                    hit_slide,
+                    ..
+                } => {
+                    let car = if which == 0 {
+                        &mut self.carousel_h
+                    } else {
+                        &mut self.carousel_v
+                    };
+                    if moved {
+                        car.end_drag();
+                    } else if let Some(idx) = hit_slide {
+                        car.select(idx);
+                    }
+                    upd.dynamic_dirty = true;
+                    upd.needs_anim = true;
+                }
+                ActiveDrag::ButtonPress { id, .. } => {
                     self.release_pressed_button(id, &mut upd);
                 }
                 ActiveDrag::None => {}
@@ -1792,25 +1977,30 @@ impl GalleryStage {
             0..=4 => {
                 if let Some(b) = self.tint_btns.get_mut(id as usize) {
                     b.set_pressed(false, None);
+                    b.set_drag_delta(0.0, 0.0);
                 }
                 upd.static_dirty = true;
             }
             5..=9 => {
                 if let Some(b) = self.row2_btns.get_mut((id - 5) as usize) {
                     b.set_pressed(false, None);
+                    b.set_drag_delta(0.0, 0.0);
                 }
                 upd.static_dirty = true;
             }
             10 => {
                 self.coh_l.set_pressed(false, None);
+                self.coh_l.set_drag_delta(0.0, 0.0);
                 upd.static_dirty = true;
             }
             11 => {
                 self.coh_r.set_pressed(false, None);
+                self.coh_r.set_drag_delta(0.0, 0.0);
                 upd.static_dirty = true;
             }
             12 => {
                 self.k_btn.set_pressed(false, None);
+                self.k_btn.set_drag_delta(0.0, 0.0);
                 upd.dynamic_dirty = true;
             }
             13 => {
@@ -1823,6 +2013,7 @@ impl GalleryStage {
             }
             15 => {
                 self.p4_trigger_btn.set_pressed(false, None);
+                self.p4_trigger_btn.set_drag_delta(0.0, 0.0);
                 upd.static_dirty = true;
             }
             _ => {}
@@ -1831,45 +2022,61 @@ impl GalleryStage {
     }
 
     fn handle_p1_press(&mut self, x: f32, y: f32, upd: &mut StageUpdate) {
-        // #1 GlassButton Tint 0..1
+        // #1 GlassButton Tint 0..1（全部支持实时橡皮筋拖拽与弹簧回弹）
         for (i, btn) in self.tint_btns.iter_mut().enumerate() {
             if btn.rect.contains(x, y) {
                 btn.set_pressed(true, Some((x, y)));
-                self.active_drag = ActiveDrag::ButtonPress { id: i as u8 };
+                self.active_drag = ActiveDrag::ButtonPress {
+                    id: i as u8,
+                    start_x: x,
+                    start_y: y,
+                };
                 upd.static_dirty = true;
                 upd.needs_anim = true;
-                upd.feedback = Some(format!("Clicked {}", btn.label));
+                upd.feedback = Some(format!("Pressed {} (drag to pull)", btn.label));
                 return;
             }
         }
-        // #1 Row 2 Buttons
+        // #1 Row 2 Buttons（全部支持实时橡皮筋拖拽与弹簧回弹）
         for (i, btn) in self.row2_btns.iter_mut().enumerate() {
             if btn.rect.contains(x, y) {
                 btn.set_pressed(true, Some((x, y)));
-                self.active_drag = ActiveDrag::ButtonPress { id: 5 + i as u8 };
+                self.active_drag = ActiveDrag::ButtonPress {
+                    id: 5 + i as u8,
+                    start_x: x,
+                    start_y: y,
+                };
                 upd.static_dirty = true;
                 upd.needs_anim = true;
-                upd.feedback = Some(format!("Clicked {}", btn.label));
+                upd.feedback = Some(format!("Pressed {} (drag to pull)", btn.label));
                 return;
             }
         }
-        // #1 Cohesion pair
+        // #1 Cohesion pair（拖拽实时拉扯/拉断液桥并按 0.07 传导按压光晕）
         if self.coh_l.rect.contains(x, y) {
             self.coh_l.set_pressed(true, Some((x, y)));
             self.coh_r.set_pressed(false, None);
-            self.active_drag = ActiveDrag::ButtonPress { id: 10 };
+            self.active_drag = ActiveDrag::ButtonPress {
+                id: 10,
+                start_x: x,
+                start_y: y,
+            };
             upd.static_dirty = true;
             upd.needs_anim = true;
-            upd.feedback = Some("Cohesion Copy → Conducts light".into());
+            upd.feedback = Some("Cohesion Copy → Drag to stretch bridge".into());
             return;
         }
         if self.coh_r.rect.contains(x, y) {
             self.coh_r.set_pressed(true, Some((x, y)));
             self.coh_l.set_pressed(false, None);
-            self.active_drag = ActiveDrag::ButtonPress { id: 11 };
+            self.active_drag = ActiveDrag::ButtonPress {
+                id: 11,
+                start_x: x,
+                start_y: y,
+            };
             upd.static_dirty = true;
             upd.needs_anim = true;
-            upd.feedback = Some("Cohesion Paste → Conducts light".into());
+            upd.feedback = Some("Cohesion Paste → Drag to stretch bridge".into());
             return;
         }
         // #1 Pull rubber-band button
@@ -1942,7 +2149,11 @@ impl GalleryStage {
                 }
                 upd.feedback = Some(format!("ButtonGroup: {label}"));
             }
-            self.active_drag = ActiveDrag::ButtonPress { id: 13 };
+            self.active_drag = ActiveDrag::ButtonPress {
+                id: 13,
+                start_x: x,
+                start_y: y,
+            };
             upd.static_dirty = true;
             upd.needs_anim = true;
             return;
@@ -1952,16 +2163,22 @@ impl GalleryStage {
             if let Some(ButtonGroupEntry::Item { label, .. }) = self.bg_v.entries.get(idx) {
                 upd.feedback = Some(format!("Vertical Group: {label}"));
             }
-            self.active_drag = ActiveDrag::ButtonPress { id: 14 };
+            self.active_drag = ActiveDrag::ButtonPress {
+                id: 14,
+                start_x: x,
+                start_y: y,
+            };
             upd.static_dirty = true;
             upd.needs_anim = true;
             return;
         }
 
-        // #4 GlassTabs (Icons, Mid-travel, Vertical)
+        // #4 GlassTabs (Icons, Mid-travel, Vertical) + #22 GlassCounter live readout
         if let Some(idx) = Self::tabs_hit_index(&self.tabs_icons, x, y) {
             self.tabs_icons.select(idx);
             self.tabs_icons.set_pressed(true);
+            let hz = [60, 120, 240][idx.min(2)];
+            self.p1_tabs_counter.set_value(hz);
             self.active_drag = ActiveDrag::Tabs {
                 id: 0,
                 start_x: x,
@@ -1969,14 +2186,17 @@ impl GalleryStage {
                 dragged: false,
             };
             upd.static_dirty = true;
+            upd.dynamic_dirty = true;
             upd.needs_anim = true;
-            upd.feedback = Some(format!("Tabs: {}", self.tabs_icons.options[idx].label));
+            upd.feedback = Some(format!("Tabs: {} ({hz} Hz)", self.tabs_icons.options[idx].label));
             return;
         }
         if let Some(idx) = Self::tabs_hit_index(&self.tabs_move, x, y) {
             self.tabs_move_user = true;
             self.tabs_move.select(idx);
             self.tabs_move.set_pressed(true);
+            let hz = [90, 144, 240][idx.min(2)];
+            self.p1_tabs_counter.set_value(hz);
             self.active_drag = ActiveDrag::Tabs {
                 id: 1,
                 start_x: x,
@@ -1985,12 +2205,14 @@ impl GalleryStage {
             };
             upd.dynamic_dirty = true;
             upd.needs_anim = true;
-            upd.feedback = Some(format!("Tabs: {}", self.tabs_move.options[idx].label));
+            upd.feedback = Some(format!("Tabs: {} ({hz} Hz)", self.tabs_move.options[idx].label));
             return;
         }
         if let Some(idx) = Self::tabs_hit_index(&self.tabs_v, x, y) {
             self.tabs_v.select(idx);
             self.tabs_v.set_pressed(true);
+            let hz = [24, 168, 365][idx.min(2)];
+            self.p1_tabs_counter.set_value(hz);
             self.active_drag = ActiveDrag::Tabs {
                 id: 2,
                 start_x: x,
@@ -1998,8 +2220,9 @@ impl GalleryStage {
                 dragged: false,
             };
             upd.static_dirty = true;
+            upd.dynamic_dirty = true;
             upd.needs_anim = true;
-            upd.feedback = Some(format!("Vertical Tabs: {}", self.tabs_v.options[idx].label));
+            upd.feedback = Some(format!("Vertical Tabs: {} ({hz} Hz)", self.tabs_v.options[idx].label));
             return;
         }
 
@@ -2176,10 +2399,14 @@ impl GalleryStage {
         if self.k_btn.rect.contains(x, y) {
             self.k_btn_user = true;
             self.k_btn.set_pressed(true, Some((x, y)));
-            self.active_drag = ActiveDrag::ButtonPress { id: 12 };
+            self.active_drag = ActiveDrag::ButtonPress {
+                id: 12,
+                start_x: x,
+                start_y: y,
+            };
             upd.dynamic_dirty = true;
             upd.needs_anim = true;
-            upd.feedback = Some("Pressed Crystal XL".into());
+            upd.feedback = Some("Pressed Crystal XL (drag to pull)".into());
             return;
         }
         if self.k_act.rect.contains(x, y) {
@@ -2737,6 +2964,75 @@ impl GalleryStage {
             return;
         }
 
+        // #23 GlassCarousel (Horizontal & Vertical)
+        for (which, name) in [(0u8, "Horizontal Carousel"), (1u8, "Vertical Carousel")] {
+            let hit = if which == 0 {
+                self.carousel_h.hit_test(x, y)
+            } else {
+                self.carousel_v.hit_test(x, y)
+            };
+            if let Some(hit) = hit {
+                let car = if which == 0 {
+                    &mut self.carousel_h
+                } else {
+                    &mut self.carousel_v
+                };
+                match hit {
+                    CarouselHit::Prev => {
+                        car.prev();
+                        car.prev_press.snap(1.0);
+                        car.prev_press.set_target(0.0);
+                        upd.feedback = Some(format!("{name}: Slide {}", car.selected + 1));
+                    }
+                    CarouselHit::Next => {
+                        car.next();
+                        car.next_press.snap(1.0);
+                        car.next_press.set_target(0.0);
+                        upd.feedback = Some(format!("{name}: Slide {}", car.selected + 1));
+                    }
+                    CarouselHit::PlayToggle => {
+                        car.toggle_playing();
+                        car.play_press.snap(1.0);
+                        car.play_press.set_target(0.0);
+                        upd.feedback = Some(format!(
+                            "{name}: {}",
+                            if car.playing { "Autoplay ON" } else { "Paused" }
+                        ));
+                    }
+                    CarouselHit::Dot(idx) => {
+                        car.select(idx);
+                        upd.feedback = Some(format!("{name}: Slide {}", idx + 1));
+                    }
+                    CarouselHit::Slide(idx) => {
+                        let start_pos = car.current_visual_pos();
+                        self.active_drag = ActiveDrag::Carousel {
+                            which,
+                            start_x: x,
+                            start_y: y,
+                            start_pos,
+                            moved: false,
+                            hit_slide: Some(idx),
+                        };
+                        upd.feedback = Some(format!("{name}: Drag or select Slide {}", idx + 1));
+                    }
+                    CarouselHit::Track => {
+                        let start_pos = car.current_visual_pos();
+                        self.active_drag = ActiveDrag::Carousel {
+                            which,
+                            start_x: x,
+                            start_y: y,
+                            start_pos,
+                            moved: false,
+                            hit_slide: None,
+                        };
+                    }
+                }
+                upd.dynamic_dirty = true;
+                upd.needs_anim = true;
+                return;
+            }
+        }
+
         let _ = palette;
     }
 
@@ -2807,7 +3103,11 @@ impl GalleryStage {
         // Page 4 Trigger Button
         if self.p4_trigger_btn.rect.contains(x, y) {
             self.p4_trigger_btn.set_pressed(true, Some((x, y)));
-            self.active_drag = ActiveDrag::ButtonPress { id: 15 };
+            self.active_drag = ActiveDrag::ButtonPress {
+                id: 15,
+                start_x: x,
+                start_y: y,
+            };
             self.trigger_page4_wave(None, sweep);
             upd.static_dirty = true;
             upd.dynamic_dirty = true;
@@ -2848,6 +3148,22 @@ impl GalleryStage {
                     upd.needs_anim = true;
                 } else if let Some(col) = Self::hit_date_reel_col(&self.time_reel, x, y) {
                     self.time_reel.flick_column(col, dir * 5.2);
+                    upd.dynamic_dirty = true;
+                    upd.needs_anim = true;
+                } else if self.carousel_h.rect.contains(x, y) {
+                    if dir > 0.0 {
+                        self.carousel_h.next();
+                    } else {
+                        self.carousel_h.prev();
+                    }
+                    upd.dynamic_dirty = true;
+                    upd.needs_anim = true;
+                } else if self.carousel_v.rect.contains(x, y) {
+                    if dir > 0.0 {
+                        self.carousel_v.next();
+                    } else {
+                        self.carousel_v.prev();
+                    }
                     upd.dynamic_dirty = true;
                     upd.needs_anim = true;
                 }
@@ -2925,6 +3241,7 @@ impl GalleryStage {
                     dy |= self.tabs_move.step(dt);
                 }
                 st |= self.tabs_v.step(dt);
+                dy |= self.p1_tabs_counter.step(dt);
 
                 if animate_live {
                     for (i, b) in self.badges.iter_mut().enumerate() {
@@ -3011,6 +3328,8 @@ impl GalleryStage {
                 let mut dy = false;
                 dy |= self.dt_reel.step(dt);
                 dy |= self.time_reel.step(dt);
+                dy |= self.carousel_h.step(dt);
+                dy |= self.carousel_v.step(dt);
                 st |= self.toaster_pile.step(dt);
                 st |= self.toaster_expanded.step(dt);
                 st |= self.dlg1.step(dt);
@@ -3102,6 +3421,26 @@ mod tests {
         assert_eq!(stage.k_tabs.selected, 2, "Bench GlassTabs must select Caustic on click");
         assert!(stage.k_tabs_user);
 
+        // Page 1: Click tabs_icons index 2 -> spins #22 GlassCounter to 240 Hz
+        let ti_r = stage.tabs_icons.rect;
+        stage.on_pointer_button(
+            GalleryPage::Controls,
+            ti_r.x + ti_r.w * 0.85,
+            ti_r.y + ti_r.h * 0.5,
+            true,
+            palette,
+            &mut swp,
+        );
+        stage.on_pointer_button(
+            GalleryPage::Controls,
+            ti_r.x + ti_r.w * 0.85,
+            ti_r.y + ti_r.h * 0.5,
+            false,
+            palette,
+            &mut swp,
+        );
+        assert_eq!(stage.p1_tabs_counter.value, 240, "Tabs click must drive #22 GlassCounter");
+
         // Page 2: Toggle Accordion Tile & GlassMenu Dark Theme radio
         let acc_orig = stage.acc_tiles.items[0].open;
         stage.on_pointer_button(
@@ -3114,7 +3453,7 @@ mod tests {
         );
         assert_ne!(stage.acc_tiles.items[0].open, acc_orig, "Accordion must toggle on click");
 
-        // Page 3: Click & wheel GlassDateReel, click Dialog cancel + reopen
+        // Page 3: Click & wheel GlassDateReel, click GlassCarousel Next button
         let before_tgt = stage.dt_reel.targets[0];
         let reel_r = stage.dt_reel.rect;
         stage.on_pointer_button(
@@ -3135,10 +3474,30 @@ mod tests {
         );
         assert_ne!(stage.dt_reel.targets[0], before_tgt, "DateReel column must step on click");
 
-        // Page 4: Click Trigger Sweep button
+        let car_before = stage.carousel_h.selected;
+        let (_, _, _, next_r) = stage.carousel_h.control_rects();
+        let next_pt = next_r.center();
+        stage.on_pointer_button(
+            GalleryPage::Surfaces,
+            next_pt.0,
+            next_pt.1,
+            true,
+            palette,
+            &mut swp,
+        );
+        assert_ne!(
+            stage.carousel_h.selected, car_before,
+            "Carousel Next button must advance slide"
+        );
+
+        // Page 4: Click Trigger Sweep button -> enters v3.4.9–3.4.10 Gather-Before-Leave phase
         let trig_pt = stage.p4_trigger_btn.rect.center();
         stage.on_pointer_button(GalleryPage::Sweep, trig_pt.0, trig_pt.1, true, palette, &mut swp);
         assert!(stage.p4_live_playing, "Page 4 Trigger button must fire live Pass 5 sweep");
+        assert!(
+            matches!(stage.p4_live_sweep.phase, harness_glass_kit::SweepPhase::Gather { .. }),
+            "Live Sweep trigger must start with Gather-Before-Leave phase"
+        );
     }
 
     #[test]
@@ -3186,5 +3545,71 @@ mod tests {
         stage.apply_layout(&lay_1080p);
         assert_ne!(stage.checkboxes[1].checked, cb1_before);
         assert_ne!(stage.sw_off.on, sw_before);
+    }
+
+    #[test]
+    fn phase5_all_buttons_pull_rebound_and_cohesion_drag() {
+        let palette = GlassPalette::light();
+        let mut stage = GalleryStage::new(palette);
+        let lay = GalleryLayout::compute(1440.0, 900.0, GalleryPage::Controls, 0.0);
+        stage.apply_layout(&lay);
+        let mut origin = SweepOrigin::Top;
+        let mut swp_pal = SweepPalettePreset::Candy;
+        let mut prog = 0.0f32;
+        let mut gather = false;
+        let mut swp = SweepControlRef {
+            origin: &mut origin,
+            palette: &mut swp_pal,
+            progress: &mut prog,
+            gather_mode: &mut gather,
+        };
+
+        // 1. 普通按钮 tint_btns[0] 按下并向右拖拽 -> 产生橡皮筋偏移与面积守恒拉伸 -> 松手后过冲回弹
+        let b0 = stage.tint_btns[0].rect.center();
+        stage.on_pointer_button(GalleryPage::Controls, b0.0, b0.1, true, palette, &mut swp);
+        stage.on_pointer_move(GalleryPage::Controls, b0.0 + 48.0, b0.1 + 10.0);
+        for _ in 0..18 {
+            stage.step(GalleryPage::Controls, 1.0 / 60.0, true, &mut swp);
+        }
+        assert!(
+            stage.tint_btns[0].pull_state.x.value > 3.5,
+            "tint_btns[0] must follow pointer via PullState: dx={}",
+            stage.tint_btns[0].pull_state.x.value
+        );
+        assert!(
+            stage.tint_btns[0].pull_state.stretch_x > 1.005
+                && stage.tint_btns[0].pull_state.stretch_y < 1.0,
+            "PullState must apply area-preserving gel stretch"
+        );
+        stage.on_pointer_button(GalleryPage::Controls, b0.0 + 48.0, b0.1 + 10.0, false, palette, &mut swp);
+        let mut min_x = stage.tint_btns[0].pull_state.x.value;
+        for _ in 0..60 {
+            stage.step(GalleryPage::Controls, 1.0 / 60.0, true, &mut swp);
+            min_x = min_x.min(stage.tint_btns[0].pull_state.x.value);
+        }
+        assert!(
+            min_x < -0.15 && stage.tint_btns[0].pull_state.x.value.abs() < 0.8,
+            "Releasing pulled button must gel-rebound with overshoot then settle: min_x={min_x}, final={}",
+            stage.tint_btns[0].pull_state.x.value
+        );
+
+        // 2. 液桥按钮 coh_r 向右拖拽 -> 拉开动态液桥并点亮非对称按压内光
+        let cr = stage.coh_r.rect.center();
+        stage.on_pointer_button(GalleryPage::Controls, cr.0, cr.1, true, palette, &mut swp);
+        stage.on_pointer_move(GalleryPage::Controls, cr.0 + 55.0, cr.1);
+        for _ in 0..16 {
+            stage.step(GalleryPage::Controls, 1.0 / 60.0, true, &mut swp);
+        }
+        assert!(
+            stage.coh_r.pull_state.x.value > 3.5,
+            "coh_r must follow drag via PullState: dx={}",
+            stage.coh_r.pull_state.x.value
+        );
+        assert!(stage.coh_r.press_light.value() > 0.7);
+        stage.on_pointer_button(GalleryPage::Controls, cr.0 + 55.0, cr.1, false, palette, &mut swp);
+        for _ in 0..90 {
+            stage.step(GalleryPage::Controls, 1.0 / 60.0, true, &mut swp);
+        }
+        assert!(stage.coh_r.pull_state.x.value.abs() < 0.5);
     }
 }

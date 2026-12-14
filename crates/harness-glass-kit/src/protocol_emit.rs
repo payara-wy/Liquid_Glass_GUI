@@ -36,6 +36,7 @@ pub fn emit_glass_frame(
             let mode = match s.material {
                 GlassMaterial::Clear => 0u32,
                 GlassMaterial::Tinted => 1u32,
+                GlassMaterial::Bezel => 2u32,
             };
             gs.set_last_optics(
                 mode,
@@ -110,6 +111,10 @@ pub fn emit_glass_frame(
                     s.glow_amount as f64,
                 );
             }
+        }
+
+        if ver >= 4 && s.inner_depth > 0.001 {
+            gs.set_last_inner_depth(s.inner_depth.clamp(0.0, 0.95) as f64);
         }
     }
 

@@ -275,15 +275,17 @@ pub fn rgba_from_rgb(rgb: [f32; 3], a: u8) -> Color {
     )
 }
 
-/// 一帧完整的三层输出构建器：
-/// - `underlay`: 绘制在液态玻璃下方（滑轨/开关轨道/跑马灯文字/滚轮文字/装饰圆盘/弹窗暗幕），交由 Vulkan Pass 1+2 合成后被 Pass 3 液态玻璃真实折射放大
-/// - `panels`: 提交至 `z_glass_surface_v1` v3 的物理液态玻璃实例（单次 Instanced Draw）
-/// - `overlay`: 绘制在液态玻璃上方的锐利矢量图标与文字（Pass 4）
+/// 一帧完整的四层输出构建器：
+/// - `underlay`: 绘制在液态玻璃下方（滑轨/开关轨道/跑马灯文字/滚轮文字/装饰圆盘/弹窗暗幕），交由 Vulkan Pass 1+2 合成后被 Pass 3 液态玻璃真实折射模糊
+/// - `inner`: 可选「玻璃夹层」清晰透明图标层（`z_glass_shell_v1` v4 `uInnerContent`），不进 13-Tap 模糊金字塔，在玻璃内部按深度系数 `k` 独立清晰折射并位于顶层菲涅尔高光之下
+/// - `panels`: 提交至 `z_glass_surface_v1` v4 的物理液态玻璃实例（单次 Instanced Draw）
+/// - `overlay`: 绘制在液态玻璃上方的未折射锐利文字与顶层叠加元素（Pass 4）
 /// - `sweep`: 可选全屏四色液态折射波（Pass 5）
 pub struct GlassFrameBuilder<'a> {
     pub palette: GlassPalette,
     pub painter: &'a mut KitPainter,
     pub underlay: &'a mut Pixmap,
+    pub inner: Option<&'a mut Pixmap>,
     pub overlay: &'a mut Pixmap,
     pub panels: &'a mut Vec<PendingGlassPanel>,
     pub sweep: &'a mut Option<SweepWaveParams>,
@@ -303,5 +305,30 @@ impl<'a> GlassFrameBuilder<'a> {
 
     pub fn set_sweep(&mut self, params: SweepWaveParams) {
         *self.sweep = Some(params);
+    }
+
+    /// 返回当前帧是否启用了独立「玻璃夹层」纹理（`inner.is_some()`）
+    #[inline]
+    pub fn has_inner_layer(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// 返回内嵌图标绘制目标位图（已启用 `inner` 则指向 `inner`，否则无缝回退至 `overlay`）
+    #[inline]
+    pub fn icon_layer(&mut self) -> &mut Pixmap {
+        match self.inner.as_deref_mut() {
+            Some(inner) => inner,
+            None => self.overlay,
+        }
+    }
+
+    /// 返回 `(painter, icon_pixmap)` 拆分可变借用：已启用 `inner` 时指向 `inner`，否则回退至 `overlay`
+    #[inline]
+    pub fn icon_painter(&mut self) -> (&mut KitPainter, &mut Pixmap) {
+        let px = match self.inner.as_deref_mut() {
+            Some(inner) => inner,
+            None => self.overlay,
+        };
+        (self.painter, px)
     }
 }

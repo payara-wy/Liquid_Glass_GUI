@@ -11,7 +11,8 @@ use tiny_skia::Color;
 
 use crate::canvas::{IconKind, KitPainter};
 use crate::physics::{
-    accordion_ease, input_shake_x, lerp, smoothstep, GlassTempo, Spring1D, PRESS_SPRING,
+    accordion_ease, bud_constants, input_shake_x, lerp, BudChainState, GlassTempo, Spring1D,
+    DROPLET_IN_SPRING, DROPLET_OUT_SPRING, PRESS_SPRING,
 };
 use crate::theme::{rgba_from_rgb, ControlSize, GlassFrameBuilder, RectF};
 
@@ -33,7 +34,7 @@ impl SearchLayer {
     }
 }
 
-/// #15 `GlassSearch` — 多层 4 液滴搜索框（含行内自动补全、层筛选 Chip、尾部回缩与流淌结果列表）
+/// #15 `GlassSearch` — 多层 4 液滴搜索框（含行内自动补全、层筛选 Chip、117ms+50ms+20ms 链式芽生与流淌结果列表）
 #[derive(Debug, Clone)]
 pub struct GlassSearch {
     pub rect: RectF,
@@ -49,6 +50,8 @@ pub struct GlassSearch {
     pub tempo: GlassTempo,
     /// `0.0` = 静息展示尾部 4 枚图层水滴链；`1.0` = 水滴吸回并流淌展开结果面板
     pub expand_spring: Spring1D,
+    /// 严格对齐 `engine.ts` `BUD` 的 5 弹簧交错芽生状态机（117ms 回缩 → 首滴 → +50ms/+20ms 串吐）
+    pub bud_chain: BudChainState,
     pub pulse_phase: f32,
 }
 
@@ -62,27 +65,31 @@ impl GlassSearch {
         let q = query.into();
         let expanded = !q.is_empty();
         let tempo = GlassTempo::Default;
+        let layers = vec![
+            SearchLayer::new("Apps", IconKind::Grid),
+            SearchLayer::new("Files", IconKind::Folder),
+            SearchLayer::new("People", IconKind::Users),
+            SearchLayer::new("Actions", IconKind::Zap),
+        ];
+        let count = layers.len().min(4);
         Self {
             rect,
             query: q,
             placeholder: placeholder.into(),
             completion: None,
-            layers: vec![
-                SearchLayer::new("Apps", IconKind::Grid),
-                SearchLayer::new("Files", IconKind::Folder),
-                SearchLayer::new("People", IconKind::Users),
-                SearchLayer::new("Actions", IconKind::Zap),
-            ],
+            layers,
             active_layer: None,
             results,
             empty_label: "No results".into(),
             tempo,
             expand_spring: Spring1D::new(if expanded { 1.0 } else { 0.0 }, tempo.popup_spring()),
+            bud_chain: BudChainState::new(count, !expanded),
             pulse_phase: 0.0,
         }
     }
 
     pub fn with_layers(mut self, layers: Vec<SearchLayer>) -> Self {
+        self.bud_chain.count = layers.len().min(4);
         self.layers = layers;
         self
     }
@@ -94,29 +101,33 @@ impl GlassSearch {
 
     pub fn set_query(&mut self, query: impl Into<String>) {
         self.query = query.into();
-        self.expand_spring
-            .set_target(if self.query.is_empty() { 0.0 } else { 1.0 });
+        let empty = self.query.is_empty();
+        self.expand_spring.set_target(if empty { 0.0 } else { 1.0 });
+        self.bud_chain.count = self.layers.len().min(4);
+        self.bud_chain.set_budded(empty);
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
         self.pulse_phase += dt * 2.4;
-        self.expand_spring.step(dt)
+        let a = self.expand_spring.step(dt);
+        let b = self.bud_chain.step(dt);
+        a || b
     }
 
     pub fn render(&self, frame: &mut GlassFrameBuilder) {
         let p = self.expand_spring.value.clamp(0.0, 1.0);
         let light = frame.palette.is_light();
-        let bud = (1.0 - p).clamp(0.0, 1.0);
+        let bud_body = self.bud_chain.body_retract();
         let count = self.layers.len().min(4);
 
-        // 静息芽生水滴时，输入框右端平滑回缩腾出空间（保证至少保留 120px 输入宽度）
+        // 静息芽生水滴时，输入框右端先由 `budBody (9, 0.6)` 平滑回缩 117ms 腾出空间（保底 120px 输入宽度）
         let droplet_diam = self.rect.h * 0.84;
         let droplet_span = if count > 0 {
             count as f32 * (droplet_diam + 5.0) + 4.0
         } else {
             0.0
         };
-        let retracted_w = (self.rect.w - droplet_span * bud).max(120.0);
+        let retracted_w = (self.rect.w - droplet_span * bud_body).max(120.0);
         let field_rect = RectF::new(self.rect.x, self.rect.y, retracted_w, self.rect.h);
 
         let mut style = GlassStyle::crystal_clear_button(
@@ -133,26 +144,46 @@ impl GlassSearch {
         };
         style.outline_width_px = 0.9;
 
-        // 1. 静息态（bud > 0.02）：最多 4 枚图层液滴从尾部芽生并承载各自图层图标！
+        // 1. 静息/芽生中：最多 4 枚图层液滴按 `117ms -> +50ms -> +20ms` 交错从 `0.35x` 胀大抽离并带 `from=0.5` 串吐位移
         let mut drop_centers = [(0.0f32, 0.0f32, 0.0f32); 4];
-        if bud > 0.02 && count > 0 {
+        if count > 0 {
+            let mut target_xs = [0.0f32; 4];
+            let mut base_rs = [0.0f32; 4];
             let mut offset_x = field_rect.w * 0.5 + 7.0;
-            for (i, slot) in style.droplets.iter_mut().take(count).enumerate() {
-                // 依次芽生，略微递减但均足以清晰展示图层图标
+            for i in 0..count {
                 let base_r = (field_rect.h * 0.42 - i as f32 * 1.4).max(11.0);
-                let wave = (self.pulse_phase - i as f32 * 0.65).sin() * 1.2;
-                let stagger = smoothstep(i as f32 * 0.12, 0.65 + i as f32 * 0.08, bud);
-                let r = base_r * stagger;
-                let dx = lerp(field_rect.w * 0.5 - 6.0, offset_x + base_r, stagger);
-                let dy = wave * stagger;
+                base_rs[i] = base_r;
+                target_xs[i] = offset_x + base_r;
+                offset_x += base_r * 2.0 + 5.0;
+            }
+            let soft_cap = (bud_constants::SOFTNESS * field_rect.h).max(6.0);
+            for (i, slot) in style.droplets.iter_mut().take(count).enumerate() {
+                let ev = self.bud_chain.eval_droplet(i);
+                if ev.scale <= 0.01 {
+                    continue;
+                }
+                let base_r = base_rs[i];
+                let wave = (self.pulse_phase - i as f32 * 0.65).sin() * 1.2 * ev.alpha;
+                let r = base_r * ev.scale;
+                let start_x = if i == 0 {
+                    field_rect.w * 0.5 - 6.0
+                } else {
+                    lerp(target_xs[0], target_xs[i], bud_constants::FROM)
+                };
+                let dx = start_x + (target_xs[i] - start_x) * ev.travel;
+                let dy = wave;
+                let melt_k = if i == 0 {
+                    (soft_cap * 1.15 * ev.bridge).max(4.5 * ev.scale)
+                } else {
+                    (soft_cap * 0.85 * ev.bridge).max(3.5 * ev.scale)
+                };
                 *slot = GlassDroplet {
                     dx,
                     dy,
                     radius: r,
-                    melt_k: if i == 0 { 11.5 * stagger } else { 8.5 * stagger },
+                    melt_k,
                 };
-                drop_centers[i] = (dx, dy, stagger);
-                offset_x += base_r * 2.0 + 5.0;
+                drop_centers[i] = (dx, dy, ev.alpha);
             }
         }
 
@@ -198,17 +229,21 @@ impl GlassSearch {
             );
         }
 
+        if frame.has_inner_layer() {
+            style.inner_depth = 0.46;
+        }
         frame.push_glass(field_rect, style);
 
-        // 搜索图标 + 可选当前锁定图层胶囊 + 输入文本 + 行内淡灰自动补全
+        // 搜索图标入夹层 + 可选当前锁定图层胶囊 + 输入文本 + 行内淡灰自动补全
         let cy = field_rect.y + field_rect.h * 0.5;
+        let search_ink = frame.palette.ink_secondary;
         KitPainter::draw_icon(
-            frame.overlay,
+            frame.icon_layer(),
             IconKind::Search,
             field_rect.x + 19.0,
             cy,
             14.0,
-            frame.palette.ink_secondary,
+            search_ink,
         );
         let mut text_x = field_rect.x + 34.0;
         if let Some(layer) = self.active_layer.and_then(|i| self.layers.get(i)) {
@@ -275,19 +310,26 @@ impl GlassSearch {
             }
         }
 
-        // 静息每枚水滴内绘制各自图层图标（Apps / Files / People / Actions）
-        if bud > 0.40 && count > 0 {
+        // 静息/芽生每枚水滴内绘制各自图层图标（Apps / Files / People / Actions），直接嵌入水滴玻璃夹层！
+        if count > 0 {
             let (cx, cy) = field_rect.center();
             for (i, layer) in self.layers.iter().take(count).enumerate() {
-                let (dx, dy, st) = drop_centers[i];
-                if st > 0.45 {
-                    let a = (((st - 0.45) / 0.55).clamp(0.0, 1.0) * 230.0).round() as u8;
+                let (dx, dy, alpha) = drop_centers[i];
+                if alpha > 0.05 {
+                    let a = (alpha.clamp(0.0, 1.0) * 230.0).round() as u8;
                     let col = if light {
                         Color::from_rgba8(54, 62, 76, a)
                     } else {
                         Color::from_rgba8(216, 228, 246, a)
                     };
-                    KitPainter::draw_icon(frame.overlay, layer.icon, cx + dx, cy + dy, 12.5, col);
+                    KitPainter::draw_icon(
+                        frame.icon_layer(),
+                        layer.icon,
+                        cx + dx,
+                        cy + dy,
+                        12.5,
+                        col,
+                    );
                 }
             }
         }
@@ -362,19 +404,20 @@ impl GlassSearch {
                     muted,
                 );
             } else {
+                let accent_blue = frame.palette.accent_blue;
                 for (i, (icon, title, tag)) in self.results.iter().enumerate() {
                     let ry = res_rect.y + 6.0 + chips_h + i as f32 * row_h;
                     if ry + row_h - 4.0 > res_rect.y + res_rect.h {
                         break;
                     }
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         *icon,
                         res_rect.x + 22.0,
                         ry + row_h * 0.5,
                         13.5,
                         if i == 0 {
-                            rgba_from_rgb(frame.palette.accent_blue, a)
+                            rgba_from_rgb(accent_blue, a)
                         } else {
                             ink
                         },
@@ -457,7 +500,14 @@ impl GlassInput {
             focused: false,
             invalid,
             error_message: None,
-            clear_drop_spring: Spring1D::new(if has_text { 1.0 } else { 0.0 }, PRESS_SPRING),
+            clear_drop_spring: Spring1D::new(
+                if has_text { 1.0 } else { 0.0 },
+                if has_text {
+                    DROPLET_OUT_SPRING
+                } else {
+                    DROPLET_IN_SPRING
+                },
+            ),
             error_pill_spring: Spring1D::new(if invalid { 1.0 } else { 0.0 }, PRESS_SPRING),
             shake_progress: if invalid { 0.25 } else { 0.0 },
         }
@@ -496,6 +546,11 @@ impl GlassInput {
     pub fn set_value(&mut self, value: impl Into<String>) {
         self.value = value.into();
         let show = self.clearable && !self.value.is_empty();
+        self.clear_drop_spring.params = if show {
+            DROPLET_OUT_SPRING
+        } else {
+            DROPLET_IN_SPRING
+        };
         self.clear_drop_spring.set_target(if show { 1.0 } else { 0.0 });
     }
 
@@ -585,22 +640,29 @@ impl GlassInput {
             };
         }
 
+        let has_inner_icon = matches!(self.start_adornment, Some(InputAdornment::Icon(_)))
+            || matches!(self.end_adornment, Some(InputAdornment::Icon(_)))
+            || drop_p > 0.35;
+        if has_inner_icon && frame.has_inner_layer() {
+            style.inner_depth = 0.46;
+        }
         frame.push_glass(r, style);
 
-        // Start / End 前后饰件
+        // Start / End 前后饰件（图标入夹层，文本留顶层 overlay）
         let cy = r.y + r.h * 0.5;
         let ty = r.y + (r.h - 16.0) * 0.5;
         let mut left_pad = 16.0;
+        let ink_muted = frame.palette.ink_muted;
         if let Some(start) = &self.start_adornment {
             match start {
                 InputAdornment::Icon(ic) => {
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         *ic,
                         r.x + 19.0,
                         cy,
                         14.0,
-                        frame.palette.ink_muted,
+                        ink_muted,
                     );
                     left_pad = 35.0;
                 }
@@ -614,7 +676,7 @@ impl GlassInput {
                         pw + 4.0,
                         13.0,
                         false,
-                        frame.palette.ink_muted,
+                        ink_muted,
                     );
                     left_pad = 18.0 + pw;
                 }
@@ -625,12 +687,12 @@ impl GlassInput {
             match end {
                 InputAdornment::Icon(ic) => {
                     KitPainter::draw_icon(
-                        frame.overlay,
+                        frame.icon_layer(),
                         *ic,
                         r.x + r.w - 19.0,
                         cy,
                         14.0,
-                        frame.palette.ink_muted,
+                        ink_muted,
                     );
                     right_pad = 34.0;
                 }
@@ -644,7 +706,7 @@ impl GlassInput {
                         sw + 4.0,
                         13.0,
                         false,
-                        frame.palette.ink_muted,
+                        ink_muted,
                     );
                     right_pad = 20.0 + sw;
                 }
@@ -689,7 +751,7 @@ impl GlassInput {
             } else {
                 Color::from_rgba8(232, 240, 250, a)
             };
-            KitPainter::draw_icon(frame.overlay, IconKind::CloseX, cx + d0.dx, cy, 11.5, ic);
+            KitPainter::draw_icon(frame.icon_layer(), IconKind::CloseX, cx + d0.dx, cy, 11.5, ic);
         }
 
         // `GlassInputError` — 校验报错浮起红胶囊（自下方弹簧上浮并微超调）
@@ -950,6 +1012,9 @@ impl GlassAccordion {
             );
             style.corner_radii = corners;
             style.refraction_px = lerp(18.0, 22.0, e);
+            if frame.has_inner_layer() {
+                style.inner_depth = 0.45;
+            }
             frame.push_glass(rect, style);
 
             // 标题 + 右侧指示箭头
@@ -968,8 +1033,9 @@ impl GlassAccordion {
                 true,
                 title_ink,
             );
+            let chev_ink = frame.palette.ink_secondary;
             KitPainter::draw_icon(
-                frame.overlay,
+                frame.icon_layer(),
                 if e > 0.5 {
                     IconKind::ChevronDown
                 } else {
@@ -978,7 +1044,7 @@ impl GlassAccordion {
                 rect.x + rect.w - 17.0,
                 rect.y + collapsed_h * 0.5,
                 11.5,
-                frame.palette.ink_secondary,
+                chev_ink,
             );
 
             // 展开正文（渐现）
@@ -1007,34 +1073,38 @@ impl GlassAccordion {
         // Pills 形态打开卡片时，左侧绘制 `GlassAccordionPrevious`(↑) / `Next`(↓) 与右上 `Close`(×) 圆形玻璃微钮
         if self.variant == AccordionVariant::Pills && self.show_pill_nav && has_open {
             let mid_y = (self.origin.1 + cursor_y) * 0.5;
+            let nav_ink = frame.palette.ink_primary;
+            let pill_inner = if frame.has_inner_layer() { 0.45 } else { 0.0 };
             for (icon, y_off) in [(IconKind::ChevronUp, -20.0f32), (IconKind::ChevronDown, 20.0)] {
                 let br = RectF::new(self.origin.0, mid_y + y_off - 15.0, 30.0, 30.0);
-                let bs = GlassStyle::crystal_clear_button(
+                let mut bs = GlassStyle::crystal_clear_button(
                     30.0,
                     frame.palette.clear_glass_tint(),
                     if light { 0.30 } else { 0.18 },
                     0.0,
                 );
+                bs.inner_depth = pill_inner;
                 frame.push_glass(br, bs);
                 let (cx, cy) = br.center();
-                KitPainter::draw_icon(frame.overlay, icon, cx, cy, 12.5, frame.palette.ink_primary);
+                KitPainter::draw_icon(frame.icon_layer(), icon, cx, cy, 12.5, nav_ink);
             }
             let close_r = RectF::new(list_x + card_w - 28.0, self.origin.1 - 32.0, 26.0, 26.0);
-            let cs = GlassStyle::crystal_clear_button(
+            let mut cs = GlassStyle::crystal_clear_button(
                 26.0,
                 frame.palette.clear_glass_tint(),
                 if light { 0.30 } else { 0.18 },
                 0.0,
             );
+            cs.inner_depth = pill_inner;
             frame.push_glass(close_r, cs);
             let (cx, cy) = close_r.center();
             KitPainter::draw_icon(
-                frame.overlay,
+                frame.icon_layer(),
                 IconKind::CloseX,
                 cx,
                 cy,
                 11.0,
-                frame.palette.ink_primary,
+                nav_ink,
             );
         }
     }

@@ -150,6 +150,17 @@ pub struct CompositePassReport {
     pub mip_dirty_area_pct: f32,
 }
 
+/// 「玻璃夹层」内嵌图标纹理输入（`z_glass_shell_v1` v4 `uInnerContent`）：
+/// 不进入 13-Tap 模糊金字塔，在 `liquid_glass.frag` 中按深度系数 `k ∈ (0.3, 0.7)` 独立清晰折射并位于菲涅尔高光之下。
+#[derive(Clone, Copy, Default)]
+pub struct InnerContentInput<'a> {
+    pub seq: u64,
+    pub bgra: Option<&'a [u8]>,
+    pub extent: Option<(u32, u32)>,
+    pub dmabuf: Option<&'a DmaBufBufferData>,
+    pub damage: &'a [PhysicalRect],
+}
+
 #[derive(Debug, Clone)]
 pub struct FrameRenderStats {
     pub device_name: String,
@@ -1244,6 +1255,29 @@ impl SurfaceOverlayPipeline {
         used_partial
     }
 
+    fn active_view_for_slot(&self, slot_idx: usize) -> Option<vk::ImageView> {
+        let slot = slot_idx % self.staging_slots;
+        if self.slot_using_external[slot] {
+            self.slot_dmabufs[slot].as_ref().map(|d| d.view)
+        } else if self.image_initialized {
+            Some(self.surface_view)
+        } else {
+            None
+        }
+    }
+
+    fn uv_scale_for_slot(&self, slot_idx: usize) -> [f32; 2] {
+        let slot = slot_idx % self.staging_slots;
+        if self.slot_using_external[slot] {
+            [1.0, 1.0]
+        } else {
+            [
+                (self.active_width as f32 / self.width.max(1) as f32).clamp(0.0001, 1.0),
+                (self.active_height as f32 / self.height.max(1) as f32).clamp(0.0001, 1.0),
+            ]
+        }
+    }
+
     unsafe fn record_draw_slot(
         &self,
         cmd: vk::CommandBuffer,
@@ -1262,14 +1296,7 @@ impl SurfaceOverlayPipeline {
             &[self.descriptor_sets[slot]],
             &[],
         );
-        let uv_scale = if self.slot_using_external[slot] {
-            [1.0, 1.0]
-        } else {
-            [
-                (self.active_width as f32 / self.width.max(1) as f32).clamp(0.0001, 1.0),
-                (self.active_height as f32 / self.height.max(1) as f32).clamp(0.0001, 1.0),
-            ]
-        };
+        let uv_scale = self.uv_scale_for_slot(slot);
         let pc = OverlayPush {
             screen_size: [screen_w, screen_h],
             origin: [0.0, 0.0],
@@ -1340,8 +1367,11 @@ pub struct VulkanGlassEngine {
     glass_renderer: std::mem::ManuallyDrop<LiquidGlassRenderer>,
     backdrop_blit: std::mem::ManuallyDrop<SurfaceOverlayPipeline>,
     underlay_dmabuf_pipe: std::mem::ManuallyDrop<SurfaceOverlayPipeline>,
+    inner_content: std::mem::ManuallyDrop<SurfaceOverlayPipeline>,
     overlay: std::mem::ManuallyDrop<SurfaceOverlayPipeline>,
     wave_renderer: std::mem::ManuallyDrop<WaveSweepRenderer>,
+    /// 记录各帧槽位当前绑定到 `glass_renderer` binding=3 的 `VkImageView` 原始句柄（0=未绑定自定义夹层），避免稳态帧重复 `vkUpdateDescriptorSets`
+    inner_bound_view_raw: Vec<u64>,
 
     base_bgra8: Vec<u8>,
     composited_bgra8: Vec<u8>,
@@ -1366,6 +1396,16 @@ pub struct VulkanGlassEngine {
     fence: vk::Fence,
     backdrop_dirty: bool,
     pyramid_initialized: bool,
+    /// 懒分配旧帧快照（仅当客户端发起双内容 Theme Turn `SWEEP_FLAG_CAPTURE_PREV` 时才分配；默认关闭波浪时 0 字节 VRAM）
+    prev_frame_snapshot: Option<PrevFrameSnapshot>,
+    prev_frame_valid: bool,
+}
+
+struct PrevFrameSnapshot {
+    image: vk::Image,
+    mem: vk::DeviceMemory,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
 }
 
 impl VulkanGlassEngine {
@@ -1579,6 +1619,7 @@ impl VulkanGlassEngine {
             GlassRendererConfig {
                 color_format,
                 max_instances: total_ssbo_instances,
+                descriptor_slots: staging_slots,
             },
             &mip_pyramid,
             &shaders.liquid_glass_vert,
@@ -1619,6 +1660,19 @@ impl VulkanGlassEngine {
             pipeline_cache.handle,
         );
 
+        // 玻璃夹层清晰内嵌图标纹理载体（z_glass_shell_v1 v4 uInnerContent，仅由 liquid_glass.frag 深度采样，不进模糊金字塔）
+        let inner_content = SurfaceOverlayPipeline::new_with_blend(
+            &instance,
+            phys_dev,
+            device.clone(),
+            vk::Format::B8G8R8A8_UNORM,
+            width,
+            height,
+            true,
+            staging_slots,
+            pipeline_cache.handle,
+        );
+
         let overlay = SurfaceOverlayPipeline::new_with_blend(
             &instance,
             phys_dev,
@@ -1631,12 +1685,13 @@ impl VulkanGlassEngine {
             pipeline_cache.handle,
         );
 
-        let mut wave_renderer = WaveSweepRenderer::new_with_cache(
+        let mut wave_renderer = WaveSweepRenderer::new_with_particles_and_cache(
             device.clone(),
             color_format,
             &mip_pyramid,
             &shaders.wave_sweep_vert,
             &shaders.wave_sweep_frag,
+            Some((&shaders.wave_particles_vert, &shaders.wave_particles_frag)),
             pipeline_cache.handle,
         )
         .expect("WaveSweepRenderer");
@@ -1726,8 +1781,10 @@ impl VulkanGlassEngine {
             glass_renderer: std::mem::ManuallyDrop::new(glass_renderer),
             backdrop_blit: std::mem::ManuallyDrop::new(backdrop_blit),
             underlay_dmabuf_pipe: std::mem::ManuallyDrop::new(underlay_dmabuf_pipe),
+            inner_content: std::mem::ManuallyDrop::new(inner_content),
             overlay: std::mem::ManuallyDrop::new(overlay),
             wave_renderer: std::mem::ManuallyDrop::new(wave_renderer),
+            inner_bound_view_raw: vec![0; staging_slots],
             base_bgra8: Vec::new(),
             composited_bgra8: vec![0u8; (width as usize) * (height as usize) * 4],
             u8_to_f16_lut: build_u8_to_f16_lut(),
@@ -1748,9 +1805,71 @@ impl VulkanGlassEngine {
             fence,
             backdrop_dirty: true,
             pyramid_initialized: false,
+            prev_frame_snapshot: None,
+            prev_frame_valid: false,
         };
         engine.update_backdrop(atmosphere, 0.0);
         engine
+    }
+
+    /// 按需懒分配双内容 Theme Turn 旧帧快照（`COLOR_ATTACHMENT | SAMPLED`）；
+    /// 波浪特效默认关闭时永不触发分配（0 字节 VRAM 开销）。
+    unsafe fn ensure_prev_frame_snapshot(&mut self) -> Result<(), vk::Result> {
+        if self.prev_frame_snapshot.is_some() {
+            return Ok(());
+        }
+        let (image, mem, view) = try_create_2d_image(
+            &self.instance,
+            self.phys_dev,
+            &self.device,
+            self.width,
+            self.height,
+            self.color_format,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        )?;
+        let sampler = match self.device.create_sampler(
+            &vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .max_lod(0.0),
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                self.device.destroy_image_view(view, None);
+                self.device.destroy_image(image, None);
+                self.device.free_memory(mem, None);
+                return Err(e);
+            }
+        };
+        // 首次懒绑定更新 `wave_renderer` 描述符前等待空闲一次，确保多帧并发下零竞态
+        let _ = self.device.device_wait_idle();
+        self.wave_renderer.bind_prev_frame(sampler, view);
+        self.prev_frame_snapshot = Some(PrevFrameSnapshot {
+            image,
+            mem,
+            view,
+            sampler,
+        });
+        self.prev_frame_valid = false;
+        Ok(())
+    }
+
+    /// 销毁旧帧快照并将 `wave_renderer` `binding=1` 安全回退至 `mip_pyramid`（调用前须确保 GPU 空闲）
+    unsafe fn destroy_prev_frame_snapshot(&mut self) {
+        self.prev_frame_valid = false;
+        if let Some(snap) = self.prev_frame_snapshot.take() {
+            self.wave_renderer
+                .reset_prev_frame_to_backdrop(&self.mip_pyramid);
+            self.device.destroy_sampler(snap.sampler, None);
+            self.device.destroy_image_view(snap.view, None);
+            self.device.destroy_image(snap.image, None);
+            self.device.free_memory(snap.mem, None);
+        }
     }
 
     /// 零管线重编可恢复动态缩放引擎至新物理分辨率（严格两阶段提交：全部资源预分配成功后才原子替换旧句柄）：
@@ -1953,7 +2072,23 @@ impl VulkanGlassEngine {
                 self.max_image_dim_2d,
             )
             .map_err(|e| format!("prepare underlay_dmabuf_pipe resize failed: {e:?}"))?;
-        // 仅当 overlay 尚无有效画面时尝试同步预构建其后备纹理；已有有效前景帧时留待客户端新帧到达再替换，防缩放闪空
+        // 仅当 inner_content / overlay 尚无有效画面时尝试同步预构建其后备纹理；已有有效帧时留待客户端新帧到达再替换，防缩放闪空
+        let staged_inner = if !self.inner_content.image_initialized
+            && !self.inner_content.slot_using_external.iter().any(|&v| v)
+        {
+            self.inner_content
+                .prepare_resize_backing(
+                    &self.instance,
+                    self.phys_dev,
+                    new_width,
+                    new_height,
+                    self.max_image_dim_2d,
+                )
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let staged_overlay =
             if !self.overlay.image_initialized && !self.overlay.slot_using_external.iter().any(|&v| v) {
                 self.overlay
@@ -1976,6 +2111,8 @@ impl VulkanGlassEngine {
             self.glass_renderer.rebind_backdrop(&self.mip_pyramid);
             self.wave_renderer.rebind_backdrop(&self.mip_pyramid);
         }
+        // 分辨率变更后安全释放懒分配的旧帧快照，并将 wave_renderer binding=1 回退至新 mip_pyramid
+        self.destroy_prev_frame_snapshot();
         if let Some(sb) = staged_backdrop {
             self.backdrop_blit.commit_resize_backing(sb);
             self.glass_renderer
@@ -1983,6 +2120,12 @@ impl VulkanGlassEngine {
         }
         if let Some(su) = staged_underlay {
             self.underlay_dmabuf_pipe.commit_resize_backing(su);
+        }
+        if let Some(si) = staged_inner {
+            self.glass_renderer
+                .reset_inner_content_to_backdrop(&self.mip_pyramid);
+            self.inner_bound_view_raw.fill(0);
+            self.inner_content.commit_resize_backing(si);
         }
         if let Some(so) = staged_overlay {
             self.overlay.commit_resize_backing(so);
@@ -2528,6 +2671,63 @@ impl VulkanGlassEngine {
         pointer_pos: [f32; 2],
         light_mix: f32,
     ) -> CompositePassReport {
+        self.record_composite_to_target_slot_with_inner(
+            cmd,
+            slot_idx,
+            target_image,
+            target_view,
+            target_extent,
+            final_layout,
+            glass_instances,
+            underlay_seq,
+            underlay_bgra,
+            underlay_extent,
+            underlay_dmabuf,
+            underlay_damage,
+            InnerContentInput::default(),
+            overlay_seq,
+            overlay_bgra,
+            overlay_extent,
+            overlay_damage,
+            coord_extent,
+            sweep,
+            pointer_pos,
+            light_mix,
+        )
+    }
+
+    /// 完整「三层液态玻璃」跨尺寸容错多帧并发合成录制（Underlay + `uInnerContent` 玻璃夹层清晰内嵌图标层 + Overlay）：
+    /// - Underlay 经 13-Tap Compute Mip 金字塔模糊供玻璃折射；
+    /// - `inner`（`uInnerContent`）不进入模糊金字塔，在 Pass 3 `liquid_glass.frag` 中按夹层深度系数 `k` 独立清晰折射，并位于菲涅尔高光之下；
+    /// - Overlay 保持未折射顶层清晰文本叠加。
+    ///
+    /// # Safety
+    /// 同 [`Self::record_composite_to_target_slot_full`]。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn record_composite_to_target_slot_with_inner(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        slot_idx: usize,
+        target_image: vk::Image,
+        target_view: vk::ImageView,
+        target_extent: vk::Extent2D,
+        final_layout: vk::ImageLayout,
+        glass_instances: &[GlassInstance],
+        underlay_seq: u64,
+        underlay_bgra: Option<&[u8]>,
+        underlay_extent: Option<(u32, u32)>,
+        underlay_dmabuf: Option<&DmaBufBufferData>,
+        underlay_damage: &[PhysicalRect],
+        inner: InnerContentInput<'_>,
+        overlay_seq: u64,
+        overlay_bgra: Option<&[u8]>,
+        overlay_extent: Option<(u32, u32)>,
+        overlay_damage: &[PhysicalRect],
+        coord_extent: Option<(u32, u32)>,
+        sweep: &SweepWaveParams,
+        pointer_pos: [f32; 2],
+        light_mix: f32,
+    ) -> CompositePassReport {
         let mut report = CompositePassReport::default();
         let slot = slot_idx % self.staging_slots;
         let base_instance = slot * MAX_GLASS_INSTANCES;
@@ -2973,6 +3173,279 @@ impl VulkanGlassEngine {
             }
         }
 
+        // 玻璃夹层独立清晰内嵌图标层（uInnerContent）：支持 DMA-BUF 零拷贝或 wl_shm 局部脏区上传，
+        // 不进入 13-Tap 模糊金字塔，在 Pass 3 liquid_glass.frag 中按深度系数 k 独立折射并置于菲涅尔高光之下。
+        let mut has_inner_layer = false;
+        let mut inner_uv_scale = [1.0f32, 1.0f32];
+        let inner_requested = inner.seq > 0 && (inner.dmabuf.is_some() || inner.bgra.is_some());
+        if inner_requested {
+            let mut bound_inner_dmabuf = false;
+            if let Some(dmabuf) = inner.dmabuf {
+                bound_inner_dmabuf =
+                    self.try_bind_inner_dmabuf_slot(cmd, slot, dmabuf, inner.seq);
+            }
+            if !bound_inner_dmabuf {
+                if let Some(pixels) = inner.bgra {
+                    let (iw, ih) = inner
+                        .extent
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                        .unwrap_or((self.width, self.height));
+                    let expected_inner_bytes = (iw <= self.max_image_dim_2d
+                        && ih <= self.max_image_dim_2d)
+                        .then(|| {
+                            (iw as usize)
+                                .checked_mul(ih as usize)
+                                .and_then(|n| n.checked_mul(4))
+                        })
+                        .flatten();
+                    if expected_inner_bytes == Some(pixels.len()) {
+                        let exceeds_capacity =
+                            iw > self.inner_content.width || ih > self.inner_content.height;
+                        let backing_area =
+                            (self.inner_content.width as u64) * (self.inner_content.height as u64);
+                        let active_area = (iw as u64) * (ih as u64);
+                        let drastically_smaller = !exceeds_capacity
+                            && backing_area > active_area.saturating_mul(4)
+                            && (self.inner_content.width > 64 || self.inner_content.height > 64);
+                        if drastically_smaller {
+                            self.inner_content.shrink_streak =
+                                self.inner_content.shrink_streak.saturating_add(1);
+                        } else {
+                            self.inner_content.shrink_streak = 0;
+                        }
+                        const INNER_SHRINK_DEBOUNCE_FRAMES: u32 = 120;
+                        let should_shrink =
+                            self.inner_content.shrink_streak >= INNER_SHRINK_DEBOUNCE_FRAMES;
+
+                        let mut resized_inner = false;
+                        let mut ready = true;
+                        if exceeds_capacity || should_shrink {
+                            let target_w = if exceeds_capacity {
+                                iw.max(self.inner_content.width)
+                            } else {
+                                iw
+                            };
+                            let target_h = if exceeds_capacity {
+                                ih.max(self.inner_content.height)
+                            } else {
+                                ih
+                            };
+                            let _ = self.device.device_wait_idle();
+                            // 必须在销毁旧 surface_view 之前解绑 glass_renderer binding=3，杜绝悬垂描述符 UAF
+                            self.glass_renderer
+                                .reset_inner_content_to_backdrop(&self.mip_pyramid);
+                            self.inner_bound_view_raw.fill(0);
+                            match self.inner_content.resize_backing(
+                                &self.instance,
+                                self.phys_dev,
+                                target_w,
+                                target_h,
+                                self.max_image_dim_2d,
+                            ) {
+                                Ok(()) => {
+                                    resized_inner = true;
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[harness-compositor] warning: inner_content resize_backing({target_w}x{target_h}) failed: {err:?}; skipping inner upload"
+                                    );
+                                    if exceeds_capacity {
+                                        ready = false;
+                                    } else {
+                                        self.inner_content.shrink_streak = 0;
+                                    }
+                                }
+                            }
+                        }
+                        if ready {
+                            // 若此前该槽位绑定了外部 DMA-BUF，先解绑 glass_renderer binding=3 再由 record_upload_region_sized 释放旧 DMA-BUF
+                            if self.inner_content.slot_using_external[slot] {
+                                self.glass_renderer
+                                    .reset_inner_content_slot_to_backdrop(slot, &self.mip_pyramid);
+                                self.inner_bound_view_raw[slot] = 0;
+                            }
+                            let content_dim_changed = self.inner_content.active_width != iw
+                                || self.inner_content.active_height != ih;
+                            let in_dirty = if !resized_inner
+                                && !content_dim_changed
+                                && self.resolved_cfg.partial_damage_mip
+                            {
+                                merge_damage_rect_with_threshold(
+                                    inner.damage,
+                                    iw,
+                                    ih,
+                                    false,
+                                    self.resolved_cfg.partial_damage_threshold,
+                                )
+                            } else {
+                                None
+                            };
+                            let _ = self.inner_content.record_upload_region_sized(
+                                cmd,
+                                slot,
+                                inner.seq,
+                                resized_inner || content_dim_changed,
+                                iw,
+                                ih,
+                                pixels,
+                                in_dirty,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(view) = self.inner_content.active_view_for_slot(slot) {
+                let view_raw = vk::Handle::as_raw(view);
+                if self.inner_content.slot_using_external[slot]
+                    || self.inner_bound_view_raw[slot] != view_raw
+                {
+                    self.glass_renderer.bind_inner_content_slot(
+                        slot,
+                        self.inner_content.sampler,
+                        view,
+                    );
+                    self.inner_bound_view_raw[slot] = if self.inner_content.slot_using_external[slot]
+                    {
+                        0
+                    } else {
+                        view_raw
+                    };
+                }
+                has_inner_layer = true;
+                inner_uv_scale = self.inner_content.uv_scale_for_slot(slot);
+            }
+        }
+
+        let (coord_w, coord_h) = coord_extent
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unwrap_or((self.width, self.height));
+
+        // 可选双内容 Theme Turn 旧帧快照捕获（SWEEP_FLAG_CAPTURE_PREV）或 Mode 5 全页 Gather 实时折射快照（仅在启用波浪时按需懒分配，默认关闭波浪 0 字节 VRAM）
+        let capture_for_gather =
+            sweep.active && sweep.base_origin_mode() == 5 && !sweep.wants_dissolve_prev();
+        let mut gather_scene_captured = false;
+        if sweep.wants_capture_prev() || capture_for_gather {
+            match self.ensure_prev_frame_snapshot() {
+                Ok(()) => {
+                    if let Some(snap) = &self.prev_frame_snapshot {
+                        let snap_extent = vk::Extent2D {
+                            width: self.width,
+                            height: self.height,
+                        };
+                        let to_color = [vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_READ)
+                            .dst_access_mask(
+                                vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                            )
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .image(snap.image)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })];
+                        self.device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &to_color,
+                        );
+                        let snap_att = [vk::RenderingAttachmentInfo::default()
+                            .image_view(snap.view)
+                            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                            .store_op(vk::AttachmentStoreOp::STORE)];
+                        let snap_ri = vk::RenderingInfo::default()
+                            .render_area(vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent: snap_extent,
+                            })
+                            .layer_count(1)
+                            .color_attachments(&snap_att);
+                        self.device.cmd_begin_rendering(cmd, &snap_ri);
+                        self.device.cmd_set_viewport(
+                            cmd,
+                            0,
+                            &[vk::Viewport {
+                                x: 0.0,
+                                y: 0.0,
+                                width: self.width as f32,
+                                height: self.height as f32,
+                                min_depth: 0.0,
+                                max_depth: 1.0,
+                            }],
+                        );
+                        self.device.cmd_set_scissor(
+                            cmd,
+                            0,
+                            &[vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent: snap_extent,
+                            }],
+                        );
+                        self.backdrop_blit
+                            .record_draw_slot(cmd, slot, self.width as f32, self.height as f32);
+                        if self.pyramid_initialized {
+                            self.glass_renderer.record_draw_with_pointer_slot(
+                                cmd,
+                                slot,
+                                coord_w as f32,
+                                coord_h as f32,
+                                pointer_pos,
+                                light_mix,
+                                has_inner_layer,
+                                inner_uv_scale,
+                                base_instance as u32,
+                                instance_count,
+                            );
+                        }
+                        if self.overlay.is_renderable(slot) {
+                            self.overlay
+                                .record_draw_slot(cmd, slot, self.width as f32, self.height as f32);
+                        }
+                        self.device.cmd_end_rendering(cmd);
+
+                        let to_sample = [vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            .image(snap.image)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })];
+                        self.device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &to_sample,
+                        );
+                        self.prev_frame_valid = true;
+                        if capture_for_gather {
+                            gather_scene_captured = true;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[VulkanGlassEngine] lazy prev_frame_snapshot allocation skipped: {e:?}");
+                }
+            }
+        }
+
         // 硬件自适配 Pass 1 背景呈现：
         // - 真实 GPU / ARM TBDR (Mali/Adreno/Apple Silicon)、非 B8G8R8A8_UNORM Swapchain 或 Swapchain 尺寸与引擎尺寸不一致时：
         //   Dynamic Rendering `LOAD_OP_DONT_CARE` + 自适应视口纹理直绘（自动完成格式转换与缩放，绝不触发越界拷贝/渲染！）。
@@ -3164,16 +3637,16 @@ impl VulkanGlassEngine {
 
         // Pass 3: 单次 Instanced Draw 渲染全部液态玻璃（使用帧逻辑缓冲坐标系，与 Underlay/Overlay 在缩放及 HiDPI 下零错位；
         // 仅在 Mip 金字塔已成功初始化至 SHADER_READ_ONLY_OPTIMAL 后绘制，杜绝采样 UNDEFINED 布局）
-        let (coord_w, coord_h) = coord_extent
-            .filter(|&(w, h)| w > 0 && h > 0)
-            .unwrap_or((self.width, self.height));
         if self.pyramid_initialized {
-            self.glass_renderer.record_draw_with_pointer(
+            self.glass_renderer.record_draw_with_pointer_slot(
                 cmd,
+                slot,
                 coord_w as f32,
                 coord_h as f32,
                 pointer_pos,
                 light_mix,
+                has_inner_layer,
+                inner_uv_scale,
                 base_instance as u32,
                 instance_count,
             );
@@ -3185,10 +3658,19 @@ impl VulkanGlassEngine {
                 .record_draw_slot(cmd, slot, self.width as f32, self.height as f32);
         }
 
-        // Pass 5: 可选全屏色波 / 页面引力 Gather + Ripple（同样依赖 uBackdropMip）
+        // Pass 5: 可选全屏色波（7色+双缘+64/89动态微粒+双内容溶解）/ 页面引力 Gather + Ripple
         if sweep.active && self.pyramid_initialized {
+            let effective_sweep = if sweep.base_origin_mode() == 5 {
+                sweep.with_dissolve_prev(
+                    gather_scene_captured || (sweep.wants_dissolve_prev() && self.prev_frame_valid),
+                )
+            } else if self.prev_frame_valid {
+                *sweep
+            } else {
+                sweep.with_dissolve_prev(false)
+            };
             self.wave_renderer
-                .record_draw(cmd, coord_w as f32, coord_h as f32, sweep);
+                .record_draw(cmd, coord_w as f32, coord_h as f32, &effective_sweep);
         }
         self.device.cmd_end_rendering(cmd);
 
@@ -3333,6 +3815,67 @@ impl VulkanGlassEngine {
         }
     }
 
+    /// 按 `frame_slot` 零拷贝绑定玻璃夹层 `inner_dmabuf`（按 `inner_seq` 缓存复用，零 `device_wait_idle`）。
+    ///
+    /// # Safety
+    /// 调用方必须确保 `cmd` 处于录制状态（不在 DynamicRendering 内），且 `slot_idx` 对应的上一轮 GPU Fence 已完成。
+    pub unsafe fn try_bind_inner_dmabuf_slot(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        slot_idx: usize,
+        dmabuf: &DmaBufBufferData,
+        inner_seq: u64,
+    ) -> bool {
+        if !self.resolved_cfg.use_dmabuf {
+            return false;
+        }
+        let slot = slot_idx % self.staging_slots;
+        if inner_seq != 0 && self.inner_content.cached_dmabuf_seq == inner_seq {
+            if let Some(cached) = self.inner_content.cached_dmabuf.clone() {
+                if self.inner_content.slot_using_external[slot] {
+                    self.glass_renderer
+                        .reset_inner_content_slot_to_backdrop(slot, &self.mip_pyramid);
+                    self.inner_bound_view_raw[slot] = 0;
+                }
+                self.inner_content.record_bind_external_dmabuf_slot(
+                    cmd,
+                    slot_idx,
+                    cached,
+                    false,
+                    inner_seq,
+                );
+                return true;
+            }
+        }
+        match import_dmabuf_to_vulkan(
+            &self.instance,
+            self.phys_dev,
+            &self.device,
+            self.hw_caps.has_drm_modifiers,
+            dmabuf,
+        ) {
+            Ok(imported) => {
+                if self.inner_content.slot_using_external[slot] {
+                    self.glass_renderer
+                        .reset_inner_content_slot_to_backdrop(slot, &self.mip_pyramid);
+                    self.inner_bound_view_raw[slot] = 0;
+                }
+                self.inner_content.record_bind_external_dmabuf_slot(
+                    cmd,
+                    slot_idx,
+                    Arc::new(imported),
+                    true,
+                    inner_seq,
+                );
+                true
+            }
+            Err(err) => {
+                eprintln!("[harness-compositor] Inner DMA-BUF zero-copy import fallback to wl_shm: {err}");
+                false
+            }
+        }
+    }
+
     /// 返回当前已零拷贝绑定到前景层的外部内存句柄类型（`DMA_BUF_EXT` 或 `OPAQUE_FD`）
     pub fn imported_overlay_handle_type(&self) -> Option<vk::ExternalMemoryHandleTypeFlags> {
         self.overlay.cached_dmabuf.as_ref().map(|d| d.handle_type)
@@ -3356,10 +3899,12 @@ impl VulkanGlassEngine {
 
     /// 当 `end_command_buffer` / `reset_fences` / `queue_submit` 失败、已录制的 DMA-BUF
     /// `PREINITIALIZED -> SHADER_READ_ONLY_OPTIMAL` 初始布局屏障未真正提交给 GPU 执行时调用：
-    /// 清空前景与底层 DMA-BUF 缓存键，迫使下帧重新补发初始布局屏障。
+    /// 清空前景、夹层与底层 DMA-BUF 缓存键，迫使下帧重新补发初始布局屏障。
     pub fn invalidate_dmabuf_caches(&mut self) {
         self.overlay.invalidate_dmabuf_cache();
+        self.inner_content.invalidate_dmabuf_cache();
         self.underlay_dmabuf_pipe.invalidate_dmabuf_cache();
+        self.prev_frame_valid = false;
     }
 
     /// 离屏渲染完整一帧并输出 PNG（支持 GPU 与 Mesa Lavapipe）。
@@ -3526,10 +4071,55 @@ impl VulkanGlassEngine {
         underlay_dmabuf: Option<&DmaBufBufferData>,
         underlay_damage: &[PhysicalRect],
         overlay_seq: u64,
-        mut overlay_bgra: Option<&[u8]>,
+        overlay_bgra: Option<&[u8]>,
         overlay_dmabuf: Option<&DmaBufBufferData>,
         overlay_damage: &[PhysicalRect],
         sweep: &SweepWaveParams,
+        out_path: Option<&Path>,
+        readback_rgba: Option<&mut Vec<u8>>,
+    ) -> Result<FrameRenderStats, String> {
+        self.try_render_offscreen_frame_with_inner(
+            glass_instances,
+            underlay_seq,
+            underlay_bgra,
+            underlay_dmabuf,
+            underlay_damage,
+            InnerContentInput::default(),
+            overlay_seq,
+            overlay_bgra,
+            overlay_dmabuf,
+            overlay_damage,
+            None,
+            sweep,
+            [self.width as f32 * 0.35, self.height as f32 * 0.2],
+            0.35,
+            out_path,
+            readback_rgba,
+        )
+    }
+
+    /// 完整「三层液态玻璃（Underlay + `uInnerContent` 玻璃夹层 + Overlay）」离屏渲染入口（可恢复 `Result`）：
+    /// 同时支持三路 `wl_shm` / `zwp_linux_dmabuf_v1` 零拷贝、HiDPI 逻辑坐标 `coord_extent` 与自定义光标追光参数。
+    ///
+    /// # Safety
+    /// 调用者必须确保此时不存在并发访问同一 `VulkanGlassEngine` 内部 `cmd_buf`、`fence` 或回读缓冲的提交。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn try_render_offscreen_frame_with_inner(
+        &mut self,
+        glass_instances: &[GlassInstance],
+        underlay_seq: u64,
+        underlay_bgra: Option<&[u8]>,
+        underlay_dmabuf: Option<&DmaBufBufferData>,
+        underlay_damage: &[PhysicalRect],
+        inner: InnerContentInput<'_>,
+        overlay_seq: u64,
+        mut overlay_bgra: Option<&[u8]>,
+        overlay_dmabuf: Option<&DmaBufBufferData>,
+        overlay_damage: &[PhysicalRect],
+        coord_extent: Option<(u32, u32)>,
+        sweep: &SweepWaveParams,
+        pointer_pos: [f32; 2],
+        light_mix: f32,
         out_path: Option<&Path>,
         readback_rgba: Option<&mut Vec<u8>>,
     ) -> Result<FrameRenderStats, String> {
@@ -3560,7 +4150,7 @@ impl VulkanGlassEngine {
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
         };
 
-        let report = self.record_composite_to_target_slot_full(
+        let report = self.record_composite_to_target_slot_with_inner(
             self.cmd_buf,
             0,
             self.offscreen_image,
@@ -3573,14 +4163,18 @@ impl VulkanGlassEngine {
             glass_instances,
             underlay_seq,
             underlay_bgra,
+            None,
             underlay_dmabuf,
             underlay_damage,
+            inner,
             overlay_seq,
             overlay_bgra,
+            None,
             overlay_damage,
+            coord_extent,
             sweep,
-            [self.width as f32 * 0.35, self.height as f32 * 0.2],
-            0.35,
+            pointer_pos,
+            light_mix,
         );
 
         if need_readback {
@@ -3762,8 +4356,15 @@ impl Drop for VulkanGlassEngine {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            if let Some(snap) = self.prev_frame_snapshot.take() {
+                self.device.destroy_sampler(snap.sampler, None);
+                self.device.destroy_image_view(snap.view, None);
+                self.device.destroy_image(snap.image, None);
+                self.device.free_memory(snap.mem, None);
+            }
             std::mem::ManuallyDrop::drop(&mut self.wave_renderer);
             std::mem::ManuallyDrop::drop(&mut self.overlay);
+            std::mem::ManuallyDrop::drop(&mut self.inner_content);
             std::mem::ManuallyDrop::drop(&mut self.underlay_dmabuf_pipe);
             std::mem::ManuallyDrop::drop(&mut self.backdrop_blit);
             std::mem::ManuallyDrop::drop(&mut self.glass_renderer);
@@ -4095,6 +4696,7 @@ mod tests {
             let zero_cfg = GlassRendererConfig {
                 color_format: engine.color_format,
                 max_instances: 0,
+                descriptor_slots: 1,
             };
             let err = LiquidGlassRenderer::new(
                 &engine.instance,
@@ -4122,6 +4724,7 @@ mod tests {
                 GlassRendererConfig {
                     color_format: engine.color_format,
                     max_instances: 8,
+                    descriptor_slots: 1,
                 },
                 &standalone_pyramid,
                 &shaders.liquid_glass_vert,
@@ -4488,6 +5091,954 @@ mod tests {
             assert!(engine.overlay.cached_dmabuf.is_none());
             assert_eq!(engine.underlay_dmabuf_pipe.cached_dmabuf_seq, 0);
             assert!(engine.underlay_dmabuf_pipe.cached_dmabuf.is_none());
+        }
+    }
+
+    #[test]
+    fn vulkan_v34_bezel_mirror_rim_and_light_surface_gather_sweep_render_cleanly() {
+        unsafe {
+            let (w, h) = (320u32, 240u32);
+            let mut engine = VulkanGlassEngine::new(w, h, Atmosphere::GalleryLight, &[], false);
+            let no_sweep = SweepWaveParams::default();
+
+            // 1. GlassMaterial::Bezel (Glisse 端缘厚玻璃 + 7-Tap 连续色散) 在双色高对比背景上渲染
+            let mut stripe_bg = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    if x < w / 2 {
+                        // 左半：高饱和深蓝 BGRA
+                        stripe_bg[off] = 240;
+                        stripe_bg[off + 1] = 80;
+                        stripe_bg[off + 2] = 20;
+                        stripe_bg[off + 3] = 255;
+                    } else {
+                        // 右半：高饱和暖橙红 BGRA
+                        stripe_bg[off] = 25;
+                        stripe_bg[off + 1] = 95;
+                        stripe_bg[off + 2] = 248;
+                        stripe_bg[off + 3] = 255;
+                    }
+                }
+            }
+            let bezel_style = smithay_liquid_glass::GlassStyle::bezel_edge_glass(
+                20.0,
+                18.0,
+                0.24,
+                [1.0, 1.0, 1.0, 0.08],
+                true,
+            );
+            let bezel_inst =
+                GlassInstance::from_rect_and_style([100.0, 60.0, 120.0, 120.0], bezel_style);
+            let mut rgba_bezel = Vec::new();
+            let stats_bezel = engine
+                .try_render_offscreen_frame_with_dmabufs(
+                    &[bezel_inst],
+                    1,
+                    Some(&stripe_bg),
+                    None,
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &no_sweep,
+                    None,
+                    Some(&mut rgba_bezel),
+                )
+                .expect("Bezel offscreen render");
+            assert_eq!(stats_bezel.glass_draw_calls, 1);
+            assert_eq!(rgba_bezel.len(), (w * h * 4) as usize);
+            // 验证 Bezel 内部存在折射混合（同时出现偏蓝与偏红/暖色，无全黑/全白损坏）
+            let p_left = ((120 * w + 112) * 4) as usize;
+            let p_right = ((120 * w + 208) * 4) as usize;
+            assert!(
+                rgba_bezel[p_left + 2] > rgba_bezel[p_left] + 30
+                    && rgba_bezel[p_right] > rgba_bezel[p_right + 2] + 30,
+                "Bezel glass must refract left blue & right orange cleanly: left={:?}, right={:?}",
+                &rgba_bezel[p_left..p_left + 4],
+                &rgba_bezel[p_right..p_right + 4]
+            );
+
+            // 2. 实时 MIRROR 边缘环境反射与有色弹射边缘光：对比中性灰背景 vs 紧邻鲜红热色条
+            let mut neutral_bg = vec![0u8; (w * h * 4) as usize];
+            for px in neutral_bg.as_chunks_mut::<4>().0.iter_mut() {
+                px[0] = 128;
+                px[1] = 128;
+                px[2] = 128;
+                px[3] = 255;
+            }
+            let mut vivid_neighbor_bg = neutral_bg.clone();
+            // 在玻璃面板右侧紧邻外侧 x = 224..290 铺设高饱和鲜红条（玻璃面板本身在 x = 100..220 覆盖灰底）
+            for y in 40..200 {
+                for x in 222..290 {
+                    let off = ((y * w + x) * 4) as usize;
+                    vivid_neighbor_bg[off] = 10;     // B
+                    vivid_neighbor_bg[off + 1] = 20; // G
+                    vivid_neighbor_bg[off + 2] = 255; // R
+                    vivid_neighbor_bg[off + 3] = 255;
+                }
+            }
+            let clear_style = smithay_liquid_glass::GlassStyle::crystal_clear_button(
+                80.0,
+                [1.0, 1.0, 1.0],
+                0.08,
+                0.0,
+            );
+            let clear_inst =
+                GlassInstance::from_rect_and_style([100.0, 80.0, 120.0, 80.0], clear_style);
+            let mut rgba_neutral = Vec::new();
+            engine
+                .try_render_offscreen_frame_with_dmabufs(
+                    &[clear_inst],
+                    2,
+                    Some(&neutral_bg),
+                    None,
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &no_sweep,
+                    None,
+                    Some(&mut rgba_neutral),
+                )
+                .expect("neutral rim render");
+            let mut rgba_vivid = Vec::new();
+            engine
+                .try_render_offscreen_frame_with_dmabufs(
+                    &[clear_inst],
+                    3,
+                    Some(&vivid_neighbor_bg),
+                    None,
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &no_sweep,
+                    None,
+                    Some(&mut rgba_vivid),
+                )
+                .expect("vivid rim render");
+            // 统计玻璃右边缘内侧 x = 212..219, y = 100..140 的 R-B 色偏，紧邻鲜红条时必须显著偏暖！
+            let rim_warmth = |buf: &[u8]| -> i64 {
+                let mut acc = 0i64;
+                for y in 100..140 {
+                    for x in 212..219 {
+                        let off = ((y * w + x) * 4) as usize;
+                        acc += buf[off] as i64 - buf[off + 2] as i64;
+                    }
+                }
+                acc
+            };
+            let w_neutral = rim_warmth(&rgba_neutral);
+            let w_vivid = rim_warmth(&rgba_vivid);
+            assert!(
+                w_vivid > w_neutral + 400,
+                "Real-time MIRROR rim reflection must pick up adjacent vivid red strip (vivid={w_vivid}, neutral={w_neutral})"
+            );
+
+            // 3. Pass 5 wave_sweep.frag v3.4.9-3.4.10: Light Surface (0x100) vs Dark Surface & Gather-Before-Leave
+            let mut white_bg = vec![245u8; (w * h * 4) as usize];
+            for px in white_bg.as_chunks_mut::<4>().0.iter_mut() {
+                px[3] = 255;
+            }
+            let dark_sweep = SweepWaveParams {
+                active: true,
+                origin_mode: 0,
+                origin_px: [160.0, 0.0],
+                progress: 0.45,
+                lean: 0.8,
+                colors: [
+                    [0.06, 0.72, 0.96, 0.0],
+                    [0.32, 0.42, 0.98, 1.0],
+                    [0.72, 0.24, 0.96, 1.0],
+                    [0.14, 0.92, 0.78, 1.0],
+                ],
+            };
+            let light_sweep = dark_sweep.with_light_surface(true);
+            let mut rgba_dark_sw = Vec::new();
+            let mut rgba_light_sw = Vec::new();
+            let st_dark = engine
+                .try_render_offscreen_frame_with_dmabufs(
+                    &[],
+                    4,
+                    Some(&white_bg),
+                    None,
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &dark_sweep,
+                    None,
+                    Some(&mut rgba_dark_sw),
+                )
+                .expect("dark sweep render");
+            let st_light = engine
+                .try_render_offscreen_frame_with_dmabufs(
+                    &[],
+                    4,
+                    Some(&white_bg),
+                    None,
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &light_sweep,
+                    None,
+                    Some(&mut rgba_light_sw),
+                )
+                .expect("light sweep render");
+            assert_eq!(st_dark.wave_draw_calls, 1);
+            assert_eq!(st_light.wave_draw_calls, 1);
+            assert_ne!(
+                rgba_dark_sw, rgba_light_sw,
+                "Light Surface wave mode (0x100) must produce distinct rendering from Dark Surface mode"
+            );
+
+            // Gather-Before-Leave (progress = 0.0, lean = 0.85) on edge mode 0 and center mode 4
+            for base_mode in [0u32, 4u32] {
+                let gather_prelaunch = SweepWaveParams {
+                    active: true,
+                    origin_mode: base_mode | smithay_liquid_glass::SWEEP_FLAG_LIGHT_SURFACE,
+                    origin_px: if base_mode == 4 { [160.0, 120.0] } else { [160.0, 0.0] },
+                    progress: 0.0,
+                    lean: 0.85,
+                    colors: light_sweep.colors,
+                };
+                let mut rgba_gather = Vec::new();
+                let st_g = engine
+                    .try_render_offscreen_frame_with_dmabufs(
+                        &[],
+                        4,
+                        Some(&white_bg),
+                        None,
+                        &[],
+                        0,
+                        None,
+                        None,
+                        &[],
+                        &gather_prelaunch,
+                        None,
+                        Some(&mut rgba_gather),
+                    )
+                    .expect("gather-before-leave render");
+                assert_eq!(st_g.wave_draw_calls, 1);
+                // 确认发波前聚拢确实对页面画出了可见的边缘/环形发光与色泽变化
+                let diff_pixels = rgba_gather
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| (p[0] as i32 - 245).abs() > 4 || (p[1] as i32 - 245).abs() > 4 || (p[2] as i32 - 245).abs() > 4)
+                    .count();
+                assert!(
+                    diff_pixels > 50,
+                    "Gather-Before-Leave mode {base_mode} must emit visible pre-launch gather glow (diff_pixels={diff_pixels})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_glass_sandwich_depth_refraction_frost_bg_crisp_icon_edge_bend_and_fresnel_cover() {
+        let (w, h) = (320u32, 220u32);
+        let cfg = GlassRuntimeConfig::default();
+        let mut engine = unsafe {
+            VulkanGlassEngine::new_with_config(
+                w,
+                h,
+                Atmosphere::Glacier,
+                &[],
+                false,
+                &cfg,
+            )
+        };
+
+        // 1. 高对比度黑白棋盘格底层（周期 8px）：经 blur_lod = 3.2 磨砂后对比度大幅衰减
+        let mut checker_bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let bright = ((x / 8) + (y / 8)) % 2 == 0;
+                let v = if bright { 235u8 } else { 25u8 };
+                checker_bgra[idx] = v;
+                checker_bgra[idx + 1] = v;
+                checker_bgra[idx + 2] = v;
+                checker_bgra[idx + 3] = 255;
+            }
+        }
+
+        // 2. 玻璃夹层清晰透明图标纹理 uInnerContent（BGRA Premultiplied）：
+        //    - 卡片中心 x ∈ [154..166], y ∈ [95..125]：锐利红色矩形（验证背景高度磨砂时图标仍刀锋般清晰）
+        //    - 卡片左弧缘内侧 x ∈ [52..58], y ∈ [95..125]：锐利亮青色竖条（验证边缘按 k*bend 折射与 RGB 色散）
+        let mut inner_bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 95..125 {
+            for x in 154..166 {
+                let idx = ((y * w + x) * 4) as usize;
+                inner_bgra[idx] = 16;      // B
+                inner_bgra[idx + 1] = 32;  // G
+                inner_bgra[idx + 2] = 240; // R
+                inner_bgra[idx + 3] = 255; // A
+            }
+            for x in 52..58 {
+                let idx = ((y * w + x) * 4) as usize;
+                inner_bgra[idx] = 245;     // B
+                inner_bgra[idx + 1] = 235; // G
+                inner_bgra[idx + 2] = 240; // R (纯白竖条以便清晰观测边缘 R/B 色散分离)
+                inner_bgra[idx + 3] = 255; // A
+            }
+        }
+
+        let make_card = |inner_depth: f32, press_light_strength: f32| {
+            let mut st = smithay_liquid_glass::GlassStyle::field_or_surface(
+                28.0,
+                [0.92, 0.96, 1.0],
+                0.14,
+                3.2,
+                true,
+            );
+            st.blur_lod = 3.2;
+            st.blur_edge = 3.5;
+            st.refraction_px = 42.0;
+            st.bevel_ratio = 0.45;
+            st.dispersion = 0.45;
+            st.rim_intensity = 0.72;
+            st.inner_depth = inner_depth;
+            if press_light_strength > 0.0 {
+                st.press_light = [0.0, 0.0, 90.0, press_light_strength];
+            }
+            GlassInstance::from_rect_and_style([40.0, 40.0, 240.0, 140.0], st)
+        };
+
+        let no_sweep = SweepWaveParams::default();
+        let inner_in = InnerContentInput {
+            seq: 1,
+            bgra: Some(&inner_bgra),
+            extent: Some((w, h)),
+            dmabuf: None,
+            damage: &[],
+        };
+
+        let sample_px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * w + x) * 4) as usize;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+
+        unsafe {
+            // Frame A: inner_depth = 0.0（仅磨砂背景，不采样夹层）
+            let mut rgba_bg_only = Vec::new();
+            engine
+                .try_render_offscreen_frame_with_inner(
+                    &[make_card(0.0, 0.0)],
+                    1,
+                    Some(&checker_bgra),
+                    None,
+                    &[],
+                    inner_in,
+                    0,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    &no_sweep,
+                    [160.0, 110.0],
+                    0.0,
+                    None,
+                    Some(&mut rgba_bg_only),
+                )
+                .expect("render frosted bg only");
+
+            // 验证玻璃中心磨砂背景棋盘格对比度被显著模糊（远小于玻璃外部 210 级跳变）
+            let out_a = sample_px(&rgba_bg_only, 4, 4)[0] as i32;
+            let out_b = sample_px(&rgba_bg_only, 12, 4)[0] as i32;
+            let in_a = sample_px(&rgba_bg_only, 156, 108)[0] as i32;
+            let in_b = sample_px(&rgba_bg_only, 164, 108)[0] as i32;
+            let outside_contrast = (out_a - out_b).abs();
+            let frosted_contrast = (in_a - in_b).abs();
+            assert!(
+                outside_contrast > 150 && frosted_contrast < outside_contrast / 3,
+                "glass backdrop must be heavily frosted (outside={outside_contrast}, inside={frosted_contrast})"
+            );
+
+            // Frame B: inner_depth = 0.35（浅夹层）
+            let mut rgba_k35 = Vec::new();
+            engine
+                .try_render_offscreen_frame_with_inner(
+                    &[make_card(0.35, 0.0)],
+                    1,
+                    Some(&checker_bgra),
+                    None,
+                    &[],
+                    inner_in,
+                    0,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    &no_sweep,
+                    [160.0, 110.0],
+                    0.0,
+                    None,
+                    Some(&mut rgba_k35),
+                )
+                .expect("render k=0.35");
+
+            // Frame C: inner_depth = 0.70（深夹层）
+            let mut rgba_k70 = Vec::new();
+            engine
+                .try_render_offscreen_frame_with_inner(
+                    &[make_card(0.70, 0.0)],
+                    1,
+                    Some(&checker_bgra),
+                    None,
+                    &[],
+                    inner_in,
+                    0,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    &no_sweep,
+                    [160.0, 110.0],
+                    0.0,
+                    None,
+                    Some(&mut rgba_k70),
+                )
+                .expect("render k=0.70");
+
+            // 1) 验证中心红色图标在高度磨砂背景下依然保持刀锋清晰（边界 2px 内红-蓝差跳变 > 130）
+            let icon_inside = sample_px(&rgba_k70, 160, 110);
+            let icon_just_left = sample_px(&rgba_k70, 151, 110);
+            let rb_inside = icon_inside[0] as i32 - icon_inside[2] as i32;
+            let rb_outside = icon_just_left[0] as i32 - icon_just_left[2] as i32;
+            assert!(
+                rb_inside > 140 && rb_outside.abs() < 40,
+                "embedded center icon must stay razor-sharp over frosted bg (inside={icon_inside:?}, outside={icon_just_left:?})"
+            );
+
+            // 2) 验证边缘竖条按深度系数 k 产生差异折射位移，且在 k=0.70 边缘存在可测 RGB 色散
+            let mut edge_diff_sum = 0i64;
+            let mut max_rb_chroma_edge = 0i32;
+            for x in 42..68 {
+                let p35 = sample_px(&rgba_k35, x, 110);
+                let p70 = sample_px(&rgba_k70, x, 110);
+                edge_diff_sum += (p35[0] as i64 - p70[0] as i64).abs()
+                    + (p35[1] as i64 - p70[1] as i64).abs()
+                    + (p35[2] as i64 - p70[2] as i64).abs();
+                let chroma = (p70[0] as i32 - p70[2] as i32).abs();
+                if chroma > max_rb_chroma_edge {
+                    max_rb_chroma_edge = chroma;
+                }
+            }
+            assert!(
+                edge_diff_sum > 120,
+                "k=0.70 vs k=0.35 must produce distinct edge refraction displacement (edge_diff_sum={edge_diff_sum})"
+            );
+            assert!(
+                max_rb_chroma_edge >= 6,
+                "k=0.70 curved rim must show subtle R/B chromatic dispersion on embedded white bar (max_rb_chroma_edge={max_rb_chroma_edge})"
+            );
+
+            // 3) 验证顶层高光（按压白光 + 菲涅尔）严密覆盖在夹层图标之上：开启 press_light 后中心红色图标绿/蓝通道明显被顶层白光提亮
+            let mut rgba_lit = Vec::new();
+            engine
+                .try_render_offscreen_frame_with_inner(
+                    &[make_card(0.55, 0.85)],
+                    1,
+                    Some(&checker_bgra),
+                    None,
+                    &[],
+                    inner_in,
+                    0,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    &no_sweep,
+                    [160.0, 110.0],
+                    0.0,
+                    None,
+                    Some(&mut rgba_lit),
+                )
+                .expect("render lit sandwich");
+            let unlit_ic = sample_px(&rgba_k70, 160, 110);
+            let lit_ic = sample_px(&rgba_lit, 160, 110);
+            assert!(
+                lit_ic[1] > unlit_ic[1] + 25 && lit_ic[2] > unlit_ic[2] + 25,
+                "top-layer specular/press light must glaze OVER the embedded icon (unlit={unlit_ic:?}, lit={lit_ic:?})"
+            );
+
+            // 4) 验证光标 3D 视差（light_mix=1.0 时左/右光标位置使夹层图标边缘像素产生细微视差位移）
+            let mut rgba_ptr_l = Vec::new();
+            let mut rgba_ptr_r = Vec::new();
+            engine
+                .try_render_offscreen_frame_with_inner(
+                    &[make_card(0.65, 0.0)],
+                    1,
+                    Some(&checker_bgra),
+                    None,
+                    &[],
+                    inner_in,
+                    0,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    &no_sweep,
+                    [10.0, 110.0],
+                    1.0,
+                    None,
+                    Some(&mut rgba_ptr_l),
+                )
+                .expect("render parallax left");
+            engine
+                .try_render_offscreen_frame_with_inner(
+                    &[make_card(0.65, 0.0)],
+                    1,
+                    Some(&checker_bgra),
+                    None,
+                    &[],
+                    inner_in,
+                    0,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    &no_sweep,
+                    [310.0, 110.0],
+                    1.0,
+                    None,
+                    Some(&mut rgba_ptr_r),
+                )
+                .expect("render parallax right");
+            let edge_l = sample_px(&rgba_ptr_l, 154, 110);
+            let edge_r = sample_px(&rgba_ptr_r, 154, 110);
+            assert_ne!(
+                edge_l, edge_r,
+                "pointer parallax must shift embedded icon edge (left={edge_l:?}, right={edge_r:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn vulkan_phase2_dark_mode_page_l_morphing_lens_and_mirror_reflection() {
+        let w = 320u32;
+        let h = 200u32;
+        let cfg = GlassRuntimeConfig {
+            enable_pipeline_cache: false,
+            frames_in_flight: Some(1),
+            mip_scale: smithay_liquid_glass::MipScale::Full,
+            ..Default::default()
+        };
+
+        let mut engine = unsafe {
+            VulkanGlassEngine::new_with_config(w, h, Atmosphere::GalleryDark, &[], false, &cfg)
+        };
+        let no_sweep = SweepWaveParams::default();
+        let sample_px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * w + x) * 4) as usize;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+
+        let fill_solid = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let mut v = vec![0u8; (w * h * 4) as usize];
+            for px in v.as_chunks_mut::<4>().0 {
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                px[3] = 255;
+            }
+            v
+        };
+        let dark_bg = fill_solid(23, 24, 28); // #17181c
+        let light_bg = fill_solid(222, 223, 226); // #dedfe2
+
+        // 1) pageL 自适应按压光斑：同一 press_light 强度在深色底与浅色底上的白光增量比对齐 0.16/0.30
+        let make_lit_btn = |light_strength: f32| {
+            let mut st = smithay_liquid_glass::GlassStyle::crystal_clear_button(
+                44.0,
+                [0.5, 0.5, 0.5],
+                0.0,
+                0.0,
+            );
+            st.blur_lod = 0.0;
+            st.blur_edge = 0.0;
+            st.refraction_px = 0.0;
+            st.rim_intensity = 0.0;
+            st.inner_shading = 0.0;
+            st.press_light = [0.0, 0.0, 120.0, light_strength];
+            GlassInstance::from_rect_and_style([80.0, 78.0, 160.0, 44.0], st)
+        };
+
+        unsafe {
+            let mut dark_unlit = Vec::new();
+            let mut dark_lit = Vec::new();
+            let mut light_unlit = Vec::new();
+            let mut light_lit = Vec::new();
+            engine
+                .render_offscreen_frame_full(
+                    &[make_lit_btn(0.0)],
+                    1,
+                    Some(&dark_bg),
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &no_sweep,
+                    None,
+                    Some(&mut dark_unlit),
+                );
+            engine
+                .render_offscreen_frame_full(
+                    &[make_lit_btn(0.30)],
+                    1,
+                    Some(&dark_bg),
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &no_sweep,
+                    None,
+                    Some(&mut dark_lit),
+                );
+            engine
+                .render_offscreen_frame_full(
+                    &[make_lit_btn(0.0)],
+                    2,
+                    Some(&light_bg),
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &no_sweep,
+                    None,
+                    Some(&mut light_unlit),
+                );
+            engine
+                .render_offscreen_frame_full(
+                    &[make_lit_btn(0.30)],
+                    2,
+                    Some(&light_bg),
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &no_sweep,
+                    None,
+                    Some(&mut light_lit),
+                );
+            let du = sample_px(&dark_unlit, 160, 100)[1] as f32;
+            let dl = sample_px(&dark_lit, 160, 100)[1] as f32;
+            let lu = sample_px(&light_unlit, 160, 100)[1] as f32;
+            let ll = sample_px(&light_lit, 160, 100)[1] as f32;
+            // 归一化向 255 混合比例 alpha = (lit - unlit) / (255 - unlit)
+            let alpha_dark = (dl - du) / (255.0 - du).max(1.0);
+            let alpha_light = (ll - lu) / (255.0 - lu).max(1.0);
+            assert!(
+                alpha_dark > 0.10 && alpha_dark < 0.22 && alpha_light > 0.24 && alpha_dark < alpha_light * 0.72,
+                "pageL must dim press_light on dark surface (~0.16 vs ~0.30): alpha_dark={alpha_dark:.3}, alpha_light={alpha_light:.3}"
+            );
+
+            // 2) 深色 morphing_lens 静息态呈深石墨磨砂 (#2a2c31)，浅色呈亮霜白 (#f9fafc)
+            let dark_lens = GlassInstance::from_rect_and_style(
+                [100.0, 82.0, 120.0, 36.0],
+                smithay_liquid_glass::GlassStyle::morphing_lens(36.0, 0.0, 1.0, 0.2, false),
+            );
+            let light_lens = GlassInstance::from_rect_and_style(
+                [100.0, 82.0, 120.0, 36.0],
+                smithay_liquid_glass::GlassStyle::morphing_lens(36.0, 0.0, 1.0, 0.2, true),
+            );
+            let mut dark_lens_rgba = Vec::new();
+            let mut light_lens_rgba = Vec::new();
+            engine.render_offscreen_frame_full(
+                &[dark_lens],
+                1,
+                Some(&dark_bg),
+                &[],
+                0,
+                None,
+                None,
+                &[],
+                &no_sweep,
+                None,
+                Some(&mut dark_lens_rgba),
+            );
+            engine.render_offscreen_frame_full(
+                &[light_lens],
+                2,
+                Some(&light_bg),
+                &[],
+                0,
+                None,
+                None,
+                &[],
+                &no_sweep,
+                None,
+                Some(&mut light_lens_rgba),
+            );
+            let dk_c = sample_px(&dark_lens_rgba, 160, 100);
+            let lt_c = sample_px(&light_lens_rgba, 160, 100);
+            assert!(
+                dk_c[0] < 90 && dk_c[1] < 90 && dk_c[2] < 95 && lt_c[0] > 210,
+                "dark morphing_lens must render dark graphite frost, not white: dark={dk_c:?}, light={lt_c:?}"
+            );
+
+            // 3) 深色玻璃 MIRROR 邻近色边缘映衬：右侧放高饱和洋红邻居，左侧为深色底 -> 玻璃右缘红/蓝反射高于左缘
+            let mut neighbor_bg = dark_bg.clone();
+            for y in 40..160 {
+                for x in 226..290 {
+                    let idx = ((y * w + x) * 4) as usize;
+                    neighbor_bg[idx] = 220;     // B
+                    neighbor_bg[idx + 1] = 30;  // G
+                    neighbor_bg[idx + 2] = 250; // R (洋红邻居紧贴玻璃右侧)
+                    neighbor_bg[idx + 3] = 255;
+                }
+            }
+            let mut mirror_style = smithay_liquid_glass::GlassStyle::field_or_surface(
+                20.0,
+                [0.14, 0.16, 0.20],
+                0.24,
+                2.0,
+                false,
+            );
+            mirror_style.frost_amount = 0.0;
+            mirror_style.rim_intensity = 0.65;
+            let mirror_card = GlassInstance::from_rect_and_style([80.0, 50.0, 140.0, 100.0], mirror_style);
+            let mut mirror_rgba = Vec::new();
+            engine.render_offscreen_frame_full(
+                &[mirror_card],
+                3,
+                Some(&neighbor_bg),
+                &[],
+                0,
+                None,
+                None,
+                &[],
+                &no_sweep,
+                None,
+                Some(&mut mirror_rgba),
+            );
+            // 对比玻璃右内缘 (x=216) vs 左内缘 (x=84) 的洋红 (R - G) 映衬色度
+            let left_rim = sample_px(&mirror_rgba, 84, 100);
+            let right_rim = sample_px(&mirror_rgba, 216, 100);
+            let left_rg = left_rim[0] as i32 - left_rim[1] as i32;
+            let right_rg = right_rim[0] as i32 - right_rim[1] as i32;
+            assert!(
+                right_rg > left_rg + 12,
+                "dark glass right rim must mirror magenta neighbor hue: left={left_rim:?} (R-G={left_rg}), right={right_rim:?} (R-G={right_rg})"
+            );
+
+            // 4) Phase 3 Gather Mode 5：中性纯灰背景上零自发光偏蓝，条纹背景上产生真实折射偏移，且 dusk=0.09 压暗远处
+            let mut neutral_gray = vec![0u8; (w * h * 4) as usize];
+            for px in neutral_gray.as_chunks_mut::<4>().0 {
+                px[0] = 128;
+                px[1] = 128;
+                px[2] = 128;
+                px[3] = 255;
+            }
+            let gather_ripple = smithay_liquid_glass::SweepWaveParams {
+                active: true,
+                origin_mode: 5,
+                origin_px: [160.0, 100.0],
+                progress: 0.25,
+                lean: 0.65,
+                colors: [
+                    [0.0, 0.0, 0.0, 0.0], // dusk = 0
+                    [0.0; 4],
+                    [0.0; 4],
+                    [1.0; 4],
+                ],
+            };
+            let mut gray_gather = Vec::new();
+            engine.render_offscreen_frame_full(
+                &[],
+                4,
+                Some(&neutral_gray),
+                &[],
+                0,
+                None,
+                None,
+                &[],
+                &gather_ripple,
+                None,
+                Some(&mut gray_gather),
+            );
+            // 扫描全图任意像素：纯折射在中性灰背景上绝不可产生自发光蓝移
+            let mut max_chroma_diff = 0i32;
+            for y in (10..h - 10).step_by(4) {
+                for x in (10..w - 10).step_by(4) {
+                    let p = sample_px(&gray_gather, x, y);
+                    let diff = (p[0] as i32 - p[2] as i32).abs().max((p[1] as i32 - p[2] as i32).abs());
+                    max_chroma_diff = max_chroma_diff.max(diff);
+                }
+            }
+            assert!(
+                max_chroma_diff <= 2,
+                "Mode 5 Gather must be pure refraction with zero blue self-emission on neutral gray (max_chroma_diff={max_chroma_diff})"
+            );
+
+            // 验证 dusk = 0.09 压暗远处像素
+            let mut gather_dusk = gather_ripple;
+            gather_dusk.lean = 1.0;
+            gather_dusk.progress = 0.0;
+            gather_dusk.colors[0][3] = 0.09;
+            let mut gray_dusk = Vec::new();
+            engine.render_offscreen_frame_full(
+                &[],
+                4,
+                Some(&neutral_gray),
+                &[],
+                0,
+                None,
+                None,
+                &[],
+                &gather_dusk,
+                None,
+                Some(&mut gray_dusk),
+            );
+            let far_px = sample_px(&gray_dusk, 12, 12);
+            assert!(
+                far_px[1] < 124 && far_px[1] > 105,
+                "Gather dusk=0.09 must softly dim distant neutral gray (128 -> ~117): got {far_px:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vulkan_phase4_sweep_dual_frame_theme_turn_and_particles() {
+        unsafe {
+            let w = 320u32;
+            let h = 200u32;
+            let mut engine = VulkanGlassEngine::new(w, h, Atmosphere::GalleryLight, &[], false);
+            assert!(
+                engine.prev_frame_snapshot.is_none(),
+                "prev_frame_snapshot must stay lazily unallocated (0 VRAM) when waves are inactive"
+            );
+
+            // 旧主题：明亮浅灰白背景
+            let mut old_light_bg = vec![0u8; (w * h * 4) as usize];
+            for px in old_light_bg.as_chunks_mut::<4>().0 {
+                px[0] = 244; // B
+                px[1] = 240; // G
+                px[2] = 238; // R
+                px[3] = 255;
+            }
+            // 新主题：深黑石墨背景
+            let mut new_dark_bg = vec![0u8; (w * h * 4) as usize];
+            for px in new_dark_bg.as_chunks_mut::<4>().0 {
+                px[0] = 28; // B
+                px[1] = 24; // G
+                px[2] = 22; // R
+                px[3] = 255;
+            }
+
+            // Frame 1: 捕获旧浅色主题帧至 uPrevFrame
+            let capture_sweep = SweepWaveParams::default()
+                .with_capture_prev(true)
+                .with_light_surface(true);
+            let mut cap_out = Vec::new();
+            engine.render_offscreen_frame_full(
+                &[],
+                1,
+                Some(&old_light_bg),
+                &[],
+                0,
+                None,
+                None,
+                &[],
+                &capture_sweep,
+                None,
+                Some(&mut cap_out),
+            );
+            assert!(engine.prev_frame_snapshot.is_some());
+            assert!(engine.prev_frame_valid);
+
+            // Frame 2: 切换至新深色主题 + 自顶向下 7 色波 (palette_id=1 colorful) + 64 枚动态微粒 + 双内容溶解 (progress=0.45)
+            let turn_sweep = SweepWaveParams {
+                active: true,
+                origin_mode: 0,
+                origin_px: [160.0, 0.0],
+                progress: 0.45,
+                lean: 0.4,
+                ..Default::default()
+            }
+            .with_palette_id(1)
+            .with_dissolve_prev(true)
+            .with_particles(true);
+            let mut mid_out = Vec::new();
+            engine.render_offscreen_frame_full(
+                &[],
+                2,
+                Some(&new_dark_bg),
+                &[],
+                0,
+                None,
+                None,
+                &[],
+                &turn_sweep,
+                None,
+                Some(&mut mid_out),
+            );
+            let sample = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+                let i = ((y * w + x) * 4) as usize;
+                [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+            };
+
+            // 波后顶部 (y=14)：已扫过 -> 露出新深色主题
+            let behind_px = sample(&mid_out, 160, 14);
+            assert!(
+                behind_px[0] < 60 && behind_px[1] < 60 && behind_px[2] < 65,
+                "behind wave front must reveal new dark theme: got {behind_px:?}"
+            );
+            // 波前底部 (y=186)：未扫到 -> 保持 uPrevFrame 旧浅色主题
+            let ahead_px = sample(&mid_out, 160, 186);
+            assert!(
+                ahead_px[0] > 210 && ahead_px[1] > 210 && ahead_px[2] > 210,
+                "ahead of wave front must preserve old light theme from uPrevFrame: got {ahead_px:?}"
+            );
+            // 波峰中带 (y=75..125)：必须呈现 7 色彩虹色带与粒子彩度（非纯灰）
+            let mut max_chroma = 0i32;
+            for y in 72..128 {
+                for x in (20..w - 20).step_by(6) {
+                    let p = sample(&mid_out, x, y);
+                    let mx = p[0].max(p[1]).max(p[2]) as i32;
+                    let mn = p[0].min(p[1]).min(p[2]) as i32;
+                    max_chroma = max_chroma.max(mx - mn);
+                }
+            }
+            assert!(
+                max_chroma > 35,
+                "7-color colorful wave + dynamic particles must exhibit rich chroma across crest: max_chroma={max_chroma}"
+            );
+
+            // Resize 后旧帧快照安全销毁并重置 binding=1（零悬垂描述符），再渲染一帧验证无崩溃
+            engine
+                .resize(400, 240, Atmosphere::GalleryDark)
+                .expect("resize after prev_frame_snapshot");
+            assert!(engine.prev_frame_snapshot.is_none());
+            assert!(!engine.prev_frame_valid);
+            let mut post_resize = Vec::new();
+            engine.render_offscreen_frame_full(
+                &[],
+                3,
+                None,
+                &[],
+                0,
+                None,
+                None,
+                &[],
+                &turn_sweep,
+                None,
+                Some(&mut post_resize),
+            );
+            assert_eq!(post_resize.len(), (400 * 240 * 4) as usize);
         }
     }
 }

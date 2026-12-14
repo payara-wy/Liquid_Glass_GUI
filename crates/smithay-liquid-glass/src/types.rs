@@ -3,14 +3,16 @@ use bytemuck::{Pod, Zeroable};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlassId(pub u64);
 
-/// 液态玻璃材质模式（对齐物理光学双材质体系）
+/// 液态玻璃材质模式（对齐物理光学多材质体系）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GlassMaterial {
-    /// 通透水晶折射材质：真实弯曲底层背景，并按 `tint.a` (0.0..1.0) 混合覆盖色
+    /// 通透水晶折射材质：穹顶折射 + 实时 MIRROR 边缘环境倒影 + 7-Tap 连续色散
     #[default]
     Clear,
-    /// 彩色实体透光玻璃（如强调按钮 Save / Delete / 语义主操作）：保留 3D 凸面内暗槽、高光边线与边缘透薄
+    /// 彩色实体透光玻璃（如强调按钮 Save / Delete / 语义主操作）：保留真实底层模糊折射、3D 内暗槽与边缘透薄
     Tinted,
+    /// Glisse Bezel 光学厚倒角玻璃（`pull = refract * (1 - sqrt((2-x)x))` + 7-Tap 连续色散，适用于卡片/Carousel 端缘厚玻璃）
+    Bezel,
 }
 
 /// 单个 SDF 液滴定义（相对主玻璃中心，逻辑/物理像素）
@@ -88,6 +90,9 @@ pub struct GlassStyle {
     /// 速度果冻拉伸与整体按压发光
     pub stretch: [f32; 2],
     pub glow_amount: f32,
+    /// 「玻璃夹层」内嵌图标光学深度系数 `k ∈ [0.0, 0.95]`（典型值 `0.30..=0.70`，`0.0` = 关闭夹层采样）：
+    /// 内嵌图标直接采样全分辨率透明 `uInnerContent`（不进入 13-Tap 模糊金字塔），按 `k * bend` 独立折射与轻微色散并位于顶层菲涅尔高光之下。
+    pub inner_depth: f32,
 }
 
 impl Default for GlassStyle {
@@ -120,6 +125,7 @@ impl Default for GlassStyle {
             droplets: [GlassDroplet::default(); 4],
             stretch: [1.0, 1.0],
             glow_amount: 0.0,
+            inner_depth: 0.0,
         }
     }
 }
@@ -134,6 +140,16 @@ impl GlassStyle {
     pub fn with_corners(mut self, tl: f32, tr: f32, br: f32, bl: f32) -> Self {
         self.corner_radii = [tl, tr, br, bl];
         self.corner_radius = tl.max(tr).max(br).max(bl);
+        self
+    }
+
+    /// 配置「玻璃夹层」内嵌图标深度系数 `k ∈ [0.0, 0.95]`（典型物理范围 `0.3..=0.7`）
+    pub fn with_inner_depth(mut self, depth: f32) -> Self {
+        self.inner_depth = if depth.is_finite() {
+            depth.clamp(0.0, 0.95)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -196,38 +212,68 @@ impl GlassStyle {
         }
     }
 
-    /// 预设：Slider / Switch / Tabs 的 `pressedLens` 动态形变材质（`frost_at_rest`: 1.0 = 静息白胶囊，按下变为通透放大水晶镜）
+    /// 预设：Slider / Switch / Tabs 的 `pressedLens` 动态形变材质（`frost_at_rest`: 1.0 = 静息磨砂贴平胶囊，按下绽放通透放大水晶镜；
+    /// 深色模式严格对齐 `tokens.ts` `#2a2c31` 深石墨磨砂、柔和边缘高光与 `luminance_roll_off = 0.14`，避免暗底泛白刺眼）
     pub fn morphing_lens(height: f32, press: f32, frost_at_rest: f32, magnification: f32, light_mode: bool) -> Self {
         let pc = press.clamp(0.0, 1.0);
-        // press >= 0.80 时完全清澈（frost = 0），杜绝半透明雾化与边缘 Half-Mip 模糊污染透镜内文字
-        let frost = (frost_at_rest * (1.0 - (pc * 1.25).min(1.0))).clamp(0.0, 1.0);
+        // 严格对齐原版 `pressedLens`: 线性退霜 `frost = frostAtRest * (1 - pc)`
+        let frost = (frost_at_rest * (1.0 - pc)).clamp(0.0, 1.0);
         let clear = 1.0 - frost;
         let scale = (height / 120.0).max(0.24);
         let r = height * 0.5;
-        let tint_rgb = if light_mode { [1.0, 1.0, 1.0] } else { [0.95, 0.98, 1.0] };
+        let (tint_rgb, tint_alpha, rim_base, rim_rest_floor, roll_off, sh_alpha, outline_rgba, outline_w) =
+            if light_mode {
+                (
+                    [0.976, 0.980, 0.988], // #f9fafc
+                    0.02 + 0.92 * frost,
+                    0.55,
+                    0.04,
+                    0.0,
+                    0.12,
+                    [0.0, 0.0, 0.0, 0.0],
+                    0.0,
+                )
+            } else {
+                (
+                    [0.165, 0.173, 0.192], // #2a2c31 深石墨磨砂（绝不在暗底发白）
+                    0.05 + 0.87 * frost,
+                    0.42,
+                    0.08,
+                    0.14,
+                    0.22,
+                    [1.0, 1.0, 1.0, 0.14 * frost],
+                    0.85 * frost,
+                )
+            };
         Self {
             corner_radii: [r; 4],
             corner_radius: r,
-            // 清澈态（frost == 0）中心与边缘均严格 0 模糊，确保折射放大文字（Tabs/Slider/Switch/SlideToConfirm）全幅锐利；
-            // 仅在静息磨砂态（frost > 0）平滑增加磨砂模糊。
+            // 保留清晰字体刻意优化：完全清澈态（frost == 0）中心与边缘均 0 模糊，确保 2x HiDPI 透镜内笔画全幅锐利；
+            // 静息磨砂态（frost > 0）平滑增加磨砂模糊。
             blur_lod: 2.8 * frost * frost,
             blur_edge: 2.2 * frost,
-            refraction_px: (5.0 + (26.0 - 5.0) * pc) * scale * (0.08 + 0.92 * clear),
-            magnification: magnification * pc.max(0.25 * clear),
-            rim_width_px: (44.0 + (54.0 - 44.0) * pc) * scale,
-            tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 0.02 + 0.92 * frost],
-            saturation: 1.10,
-            luminance_roll_off: 0.0,
-            shadow_bleed_px: 34.0 * scale.max(0.55),
-            shadow_alpha: 0.14 * (0.55 + 0.45 * pc) * (0.18 + 0.82 * clear),
+            // 对齐原版 `lerp(6, 37, pc) * lerp(0.06, 1, clear)`（着色器内自带 shortSide*0.44 物理防折叠限幅）
+            refraction_px: (6.0 + (37.0 - 6.0) * pc) * scale * (0.06 + 0.94 * clear),
+            // 对齐原版 `o.magnification * pc`（消除静息态放大下限偏移）
+            magnification: magnification * pc,
+            rim_width_px: (height * 0.42 + (62.0 * scale - height * 0.42) * pc).max(2.0),
+            tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], tint_alpha],
+            saturation: if light_mode { 1.10 } else { 1.18 },
+            luminance_roll_off: roll_off,
+            shadow_bleed_px: 34.0 * scale.max(0.55) * (0.60 + 0.40 * pc),
+            // 对齐原版 `o.shadowOpacity * lerp(0.55, 1, pc) * clear`：静息全磨砂胶囊贴平无投影（0.0）
+            shadow_alpha: sh_alpha * (0.55 + 0.45 * pc) * clear,
             material: GlassMaterial::Clear,
             dispersion: 0.12 * clear,
-            bevel_ratio: 0.30 + 0.06 * pc,
+            bevel_ratio: 0.34 + 0.08 * pc,
             press_amount: pc,
             frost_amount: frost,
-            inner_shading: 0.78 * clear,
-            rim_intensity: 0.56 * (0.12 + 0.88 * clear),
-            caustic_strength: 0.08 * clear,
+            // 对齐原版：全磨砂胶囊无内暗槽、高光衰减、无底缘焦散
+            inner_shading: 0.85 * clear,
+            rim_intensity: rim_base * (rim_rest_floor + (1.0 - rim_rest_floor) * clear),
+            caustic_strength: (if light_mode { 0.08 } else { 0.055 }) * clear,
+            outline_rgba,
+            outline_width_px: outline_w,
             ..Default::default()
         }
     }
@@ -264,21 +310,72 @@ impl GlassStyle {
             ..Default::default()
         }
     }
+
+    /// 预设：Glisse Bezel 光学厚倒角玻璃（适用于 Carousel 端缘厚折射玻璃与高折光卡片）
+    pub fn bezel_edge_glass(
+        radius: f32,
+        refraction_px: f32,
+        dispersion: f32,
+        tint: [f32; 4],
+        light_mode: bool,
+    ) -> Self {
+        Self {
+            corner_radii: [radius; 4],
+            corner_radius: radius,
+            blur_lod: 0.45,
+            blur_edge: 1.6,
+            refraction_px,
+            magnification: 0.095,
+            rim_width_px: 34.0,
+            tint,
+            saturation: if light_mode { 1.12 } else { 1.22 },
+            luminance_roll_off: 0.0,
+            shadow_bleed_px: 0.0,
+            shadow_alpha: 0.0,
+            material: GlassMaterial::Bezel,
+            dispersion,
+            bevel_ratio: 0.48,
+            press_amount: 0.0,
+            frost_amount: 0.0,
+            inner_shading: 0.35,
+            rim_intensity: 0.42,
+            caustic_strength: 0.04,
+            ..Default::default()
+        }
+    }
 }
+
+/// `SweepWaveParams::origin_mode` 高位标志：亮色表面专属渲染模式（Distortion Waves 2026-12-10 规范：
+/// 彩度×0.6、模糊×0.35、尾迹×0.5、波缘细线与微粒转近黑、去除发白波核）
+pub const SWEEP_FLAG_LIGHT_SURFACE: u32 = 0x0100;
+/// `SweepWaveParams::origin_mode` 标志位：渲染当前新帧前先将上一帧合成结果快照至 `uPrevFrame`（供双内容波浪翻面转场）
+pub const SWEEP_FLAG_CAPTURE_PREV: u32 = 0x0200;
+/// `SweepWaveParams::origin_mode` 标志位：Pass 5 在波前采样旧帧 `uPrevFrame`、波后露出新帧并沿波峰柔边溶解
+pub const SWEEP_FLAG_DISSOLVE_PREV: u32 = 0x0400;
+/// `SweepWaveParams::origin_mode` 标志位：启用动态微粒系统（64 边缘 / 89 中心环形微粒）
+pub const SWEEP_FLAG_PARTICLES: u32 = 0x0800;
+/// `SweepWaveParams::origin_mode` 高 4 位：内置 7 色调色板 ID（0=自定义4色, 1=colorful, 2=green, 3=ocean, 4=sunset, 5=mono）
+pub const SWEEP_PALETTE_SHIFT: u32 = 12;
+pub const SWEEP_PALETTE_MASK: u32 = 0xF000;
 
 /// 全屏液态色波转场参数（对应 `GlassSweep`）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SweepWaveParams {
     pub active: bool,
-    /// 0=top, 1=bottom, 2=left, 3=right, 4=center(radial ring)
+    /// 低字节：0=top, 1=bottom, 2=left, 3=right, 4=center(radial ring), 5=gather；
+    /// 位 `0x0100` (`SWEEP_FLAG_LIGHT_SURFACE`)：亮色页面模式；
+    /// 位 `0x0200` (`SWEEP_FLAG_CAPTURE_PREV`)：快照上一帧至 `uPrevFrame`；
+    /// 位 `0x0400` (`SWEEP_FLAG_DISSOLVE_PREV`)：波前旧帧→波后新帧双内容转场；
+    /// 位 `0x0800` (`SWEEP_FLAG_PARTICLES`)：动态微粒系统；
+    /// 高 4 位 `0xF000` (`SWEEP_PALETTE_MASK`)：7 色调色板 ID（`0..=5`）。
     pub origin_mode: u32,
     /// 归一化/像素起点坐标
     pub origin_px: [f32; 2],
     /// 波峰推进进度 [0.0..1.0]
     pub progress: f32,
-    /// 页面向起点倾斜聚集强度 [0.0..1.0]
+    /// 页面向起点/边缘聚集强度 [0.0..2.0]（发波前 Gather-before-leave 与 Mode 5 Gather 共用）
     pub lean: f32,
-    /// 4 色色波（从波尾到波前：deep, vivid, light, pale）
+    /// 4 色色波（从波尾到波前：deep, vivid, light, pale；`colors[0][3]` 复用为 `dusk` 暗化强度）
     pub colors: [[f32; 4]; 4],
 }
 
@@ -314,7 +411,7 @@ pub struct GlassInstance {
     pub tint: [f32; 4],
     /// [4] [saturation, luminance_roll_off, shadow_bleed_px, shadow_alpha]
     pub extra: [f32; 4],
-    /// [5] [material_mode (0=clear, 1=tinted), dispersion, bevel_ratio, press_amount]
+    /// [5] [material_mode (0=clear, 1=tinted, 2=bezel) + inner_depth(0..0.95), dispersion, bevel_ratio, press_amount]
     pub optics: [f32; 4],
     /// [6] [frost_amount, inner_shading, rim_intensity, caustic_strength]
     pub surface_fx: [f32; 4],
@@ -344,11 +441,91 @@ fn sanitize_f32(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
 }
 
 impl SweepWaveParams {
+    /// 设置或清除亮色页面标志位（`SWEEP_FLAG_LIGHT_SURFACE`）
+    pub fn with_light_surface(mut self, light: bool) -> Self {
+        if light {
+            self.origin_mode |= SWEEP_FLAG_LIGHT_SURFACE;
+        } else {
+            self.origin_mode &= !SWEEP_FLAG_LIGHT_SURFACE;
+        }
+        self
+    }
+
+    pub fn is_light_surface(&self) -> bool {
+        (self.origin_mode & SWEEP_FLAG_LIGHT_SURFACE) != 0
+    }
+
+    /// 设置或清除旧帧快照捕获位（`SWEEP_FLAG_CAPTURE_PREV`）
+    pub fn with_capture_prev(mut self, capture: bool) -> Self {
+        if capture {
+            self.origin_mode |= SWEEP_FLAG_CAPTURE_PREV;
+        } else {
+            self.origin_mode &= !SWEEP_FLAG_CAPTURE_PREV;
+        }
+        self
+    }
+
+    pub fn wants_capture_prev(&self) -> bool {
+        (self.origin_mode & SWEEP_FLAG_CAPTURE_PREV) != 0
+    }
+
+    /// 设置或清除旧帧→新帧波浪溶解位（`SWEEP_FLAG_DISSOLVE_PREV`）
+    pub fn with_dissolve_prev(mut self, dissolve: bool) -> Self {
+        if dissolve {
+            self.origin_mode |= SWEEP_FLAG_DISSOLVE_PREV;
+        } else {
+            self.origin_mode &= !SWEEP_FLAG_DISSOLVE_PREV;
+        }
+        self
+    }
+
+    pub fn wants_dissolve_prev(&self) -> bool {
+        (self.origin_mode & SWEEP_FLAG_DISSOLVE_PREV) != 0
+    }
+
+    /// 设置或清除动态微粒开关位（`SWEEP_FLAG_PARTICLES`）
+    pub fn with_particles(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.origin_mode |= SWEEP_FLAG_PARTICLES;
+        } else {
+            self.origin_mode &= !SWEEP_FLAG_PARTICLES;
+        }
+        self
+    }
+
+    pub fn has_particles(&self) -> bool {
+        (self.origin_mode & SWEEP_FLAG_PARTICLES) != 0
+    }
+
+    /// 指定 7 色内置调色板 ID（`0`=自定义4色, `1`=colorful, `2`=green, `3`=ocean, `4`=sunset, `5`=mono）
+    pub fn with_palette_id(mut self, id: u8) -> Self {
+        let clamped = (id.min(5) as u32) << SWEEP_PALETTE_SHIFT;
+        self.origin_mode = (self.origin_mode & !SWEEP_PALETTE_MASK) | clamped;
+        self
+    }
+
+    pub fn palette_id(&self) -> u8 {
+        (((self.origin_mode & SWEEP_PALETTE_MASK) >> SWEEP_PALETTE_SHIFT) as u8).min(5)
+    }
+
+    pub fn base_origin_mode(&self) -> u32 {
+        (self.origin_mode & 0xFF).min(5)
+    }
+
     /// 消毒来自不可信 Wayland 客户端的色波参数（过滤 NaN/Inf 并限定合理物理区间）
     pub fn sanitized(self) -> Self {
+        let base_mode = (self.origin_mode & 0xFF).min(5);
+        let flags = self.origin_mode
+            & (SWEEP_FLAG_LIGHT_SURFACE
+                | SWEEP_FLAG_CAPTURE_PREV
+                | SWEEP_FLAG_DISSOLVE_PREV
+                | SWEEP_FLAG_PARTICLES);
+        let palette = ((((self.origin_mode & SWEEP_PALETTE_MASK) >> SWEEP_PALETTE_SHIFT).min(5))
+            << SWEEP_PALETTE_SHIFT)
+            & SWEEP_PALETTE_MASK;
         Self {
             active: self.active,
-            origin_mode: self.origin_mode.min(5),
+            origin_mode: base_mode | flags | palette,
             origin_px: [
                 sanitize_f32(self.origin_px[0], -32768.0, 32768.0, 0.0),
                 sanitize_f32(self.origin_px[1], -32768.0, 32768.0, 0.0),
@@ -372,6 +549,7 @@ impl GlassInstance {
         let mode = match style.material {
             GlassMaterial::Clear => 0.0,
             GlassMaterial::Tinted => 1.0,
+            GlassMaterial::Bezel => 2.0,
         };
         let safe_rect = [
             sanitize_f32(rect[0], -32768.0, 32768.0, 0.0),
@@ -417,7 +595,7 @@ impl GlassInstance {
                 sanitize_f32(style.shadow_alpha, 0.0, 1.0, 0.0),
             ],
             optics: [
-                mode,
+                mode + sanitize_f32(style.inner_depth, 0.0, 0.95, 0.0),
                 sanitize_f32(style.dispersion, 0.0, 2.0, 0.0),
                 sanitize_f32(style.bevel_ratio, 0.0, 1.0, 0.42),
                 sanitize_f32(style.press_amount, 0.0, 1.0, 0.0),
@@ -503,5 +681,56 @@ impl GlassInstance {
         let x1 = cx + max_x + bleed;
         let y1 = cy + max_y + bleed + bottom_extra;
         [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glass_instance_inner_depth_packing_and_sanitization() {
+        assert_eq!(std::mem::size_of::<GlassInstance>(), 256);
+
+        // 1. 默认 inner_depth == 0.0 与历史版本位等价
+        for (mat, expected_base) in [
+            (GlassMaterial::Clear, 0.0f32),
+            (GlassMaterial::Tinted, 1.0f32),
+            (GlassMaterial::Bezel, 2.0f32),
+        ] {
+            let st = GlassStyle {
+                material: mat,
+                ..Default::default()
+            };
+            let inst = GlassInstance::from_rect_and_style([10.0, 20.0, 120.0, 80.0], st);
+            assert_eq!(inst.optics[0], expected_base);
+
+            let st_depth = st.with_inner_depth(0.56);
+            let inst_d = GlassInstance::from_rect_and_style([10.0, 20.0, 120.0, 80.0], st_depth);
+            let mode_f = (inst_d.optics[0] + 1e-4).floor();
+            let decoded_k = inst_d.optics[0] - mode_f;
+            assert_eq!(mode_f, expected_base);
+            assert!((decoded_k - 0.56).abs() < 1e-5);
+        }
+
+        // 2. 不可信输入 NaN / Inf / 负值 / 超 1.0 必须被消毒至 [0.0, 0.95]，绝不污染材质整数位
+        for (raw, expected_k) in [
+            (f32::NAN, 0.0f32),
+            (f32::INFINITY, 0.0f32),
+            (f32::NEG_INFINITY, 0.0f32),
+            (-2.0, 0.0f32),
+            (3.7, 0.95f32),
+        ] {
+            let st = GlassStyle {
+                material: GlassMaterial::Tinted,
+                inner_depth: raw,
+                ..Default::default()
+            };
+            let inst = GlassInstance::from_rect_and_style([0.0, 0.0, 100.0, 60.0], st);
+            let mode_f = (inst.optics[0] + 1e-4).floor();
+            let decoded_k = inst.optics[0] - mode_f;
+            assert_eq!(mode_f, 1.0);
+            assert!((decoded_k - expected_k).abs() < 1e-5);
+        }
     }
 }

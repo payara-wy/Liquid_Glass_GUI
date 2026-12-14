@@ -22,6 +22,8 @@ pub struct GlassRendererConfig {
     pub color_format: vk::Format,
     /// SSBO 总容量（若使用双缓冲/多帧并发，请设为 max_per_frame * frames_in_flight）
     pub max_instances: usize,
+    /// 多帧并发描述符槽位数（通常设为 `frames_in_flight`，默认为 1；允许每帧槽位无锁绑定独立 `uInnerContent` DMA-BUF 视图）
+    pub descriptor_slots: usize,
 }
 
 impl Default for GlassRendererConfig {
@@ -29,6 +31,7 @@ impl Default for GlassRendererConfig {
         Self {
             color_format: vk::Format::B8G8R8A8_UNORM,
             max_instances: 512,
+            descriptor_slots: 1,
         }
     }
 }
@@ -42,9 +45,12 @@ struct PushConstants {
     light_mix: f32,
     mip_lod_bias: f32,
     sharp_bicubic: f32,
+    inner_uv_scale: [f32; 2],
+    has_inner: f32,
+    _pad0: f32,
 }
 
-const _: () = assert!(std::mem::size_of::<PushConstants>() == 32);
+const _: () = assert!(std::mem::size_of::<PushConstants>() == 48);
 
 /// 统一液态玻璃实例化渲染器（Vulkan 1.3 Dynamic Rendering，Premultiplied Alpha 混合）
 pub struct LiquidGlassRenderer {
@@ -53,13 +59,14 @@ pub struct LiquidGlassRenderer {
     mip_lod_bias: f32,
     sharp_bicubic: bool,
     has_custom_sharp_backdrop: AtomicBool,
+    slot_custom_inner: Vec<AtomicBool>,
     ssbo_buffer: vk::Buffer,
     ssbo_memory: vk::DeviceMemory,
     ssbo_ptr: *mut GlassInstance,
 
     descriptor_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
-    descriptor_set: vk::DescriptorSet,
+    descriptor_sets: Vec<vk::DescriptorSet>,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     vert_module: vk::ShaderModule,
@@ -176,6 +183,7 @@ impl LiquidGlassRenderer {
                 "max_instances must be >= 1 (VUID-VkBufferCreateInfo-size-00912)",
             ));
         }
+        let slot_count = config.descriptor_slots.clamp(1, 8);
         let ssbo_bytes = config
             .max_instances
             .checked_mul(std::mem::size_of::<GlassInstance>())
@@ -228,6 +236,11 @@ impl LiquidGlassRenderer {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let descriptor_set_layout = device.create_descriptor_set_layout(&dsl_info, None)?;
@@ -236,23 +249,24 @@ impl LiquidGlassRenderer {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 2,
+                descriptor_count: (3 * slot_count) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 1,
+                descriptor_count: slot_count as u32,
             },
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .pool_sizes(&pool_sizes)
-            .max_sets(1);
+            .max_sets(slot_count as u32);
         let descriptor_pool = device.create_descriptor_pool(&pool_info, None)?;
         cleanup.descriptor_pool = Some(descriptor_pool);
 
+        let set_layouts = vec![descriptor_set_layout; slot_count];
         let alloc_set = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
-            .set_layouts(std::slice::from_ref(&descriptor_set_layout));
-        let descriptor_set = device.allocate_descriptor_sets(&alloc_set)?[0];
+            .set_layouts(&set_layouts);
+        let descriptor_sets = device.allocate_descriptor_sets(&alloc_set)?;
 
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(backdrop.sampler)
@@ -262,24 +276,31 @@ impl LiquidGlassRenderer {
             .buffer(ssbo_buffer)
             .offset(0)
             .range(ssbo_size)];
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&img_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&buf_desc),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&img_info),
-        ];
-        device.update_descriptor_sets(&writes, &[]);
+        for &ds in &descriptor_sets {
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buf_desc),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_info),
+            ];
+            device.update_descriptor_sets(&writes, &[]);
+        }
 
         let push_range = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
@@ -363,18 +384,21 @@ impl LiquidGlassRenderer {
 
         std::mem::forget(cleanup);
 
+        let slot_custom_inner = (0..slot_count).map(|_| AtomicBool::new(false)).collect();
+
         Ok(Self {
             device,
             max_instances: config.max_instances,
             mip_lod_bias: 0.0,
             sharp_bicubic: true,
             has_custom_sharp_backdrop: AtomicBool::new(false),
+            slot_custom_inner,
             ssbo_buffer,
             ssbo_memory,
             ssbo_ptr,
             descriptor_set_layout,
             descriptor_pool,
-            descriptor_set,
+            descriptor_sets,
             pipeline_layout,
             pipeline,
             vert_module,
@@ -392,37 +416,44 @@ impl LiquidGlassRenderer {
         self.sharp_bicubic = enabled;
     }
 
-    /// 当输出分辨率变化并重建 `BackdropMipPyramid` 后调用，重新绑定纹理描述符（无需重建管线）。
-    /// 若调用方未通过 [`Self::bind_sharp_backdrop`] 绑定自定义锐利背景，则同步更新 `binding = 2`（`uBackdropSharp`），
-    /// 防止独立使用本库时因 `BackdropMipPyramid` 销毁旧视图而产生 Vulkan 悬垂描述符访问。
+    /// 当输出分辨率变化并重建 `BackdropMipPyramid` 后调用，重新绑定所有槽位的背景纹理描述符（无需重建管线）。
+    /// 未绑定自定义锐利背景/内嵌图标层的槽位会同步更新 `binding = 2` / `binding = 3`，杜绝任何 Vulkan 悬垂描述符访问。
     ///
     /// # Safety
-    /// 调用前必须确保 GPU 不再使用当前 `descriptor_set`（例如已完成上一帧 Fence 等待）。
+    /// 调用前必须确保 GPU 不再使用任何 `descriptor_sets`（例如已完成 `device_wait_idle()`）。
     pub unsafe fn rebind_backdrop(&self, backdrop: &BackdropMipPyramid) {
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(backdrop.sampler)
             .image_view(backdrop.full_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        if self.has_custom_sharp_backdrop.load(Ordering::Acquire) {
-            let write = [vk::WriteDescriptorSet::default()
-                .dst_set(self.descriptor_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&img_info)];
-            self.device.update_descriptor_sets(&write, &[]);
-        } else {
-            let writes = [
+        let custom_sharp = self.has_custom_sharp_backdrop.load(Ordering::Acquire);
+        for (idx, &ds) in self.descriptor_sets.iter().enumerate() {
+            let mut writes = Vec::with_capacity(3);
+            writes.push(
                 vk::WriteDescriptorSet::default()
-                    .dst_set(self.descriptor_set)
+                    .dst_set(ds)
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&img_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.descriptor_set)
-                    .dst_binding(2)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&img_info),
-            ];
+            );
+            if !custom_sharp {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&img_info),
+                );
+            }
+            if !self.slot_custom_inner[idx].load(Ordering::Acquire) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&img_info),
+                );
+            }
             self.device.update_descriptor_sets(&writes, &[]);
         }
     }
@@ -430,19 +461,88 @@ impl LiquidGlassRenderer {
     /// 绑定原生全分辨率锐利背景视图（`binding = 2`），供 `MipScale::Half` 模式下 `rawLod < 1.0` 的清澈透镜零损耗直采。
     ///
     /// # Safety
-    /// 调用前必须确保 GPU 不再使用当前 `descriptor_set`，且 `sampler` / `view` 存活时间长于渲染调用。
+    /// 调用前必须确保 GPU 不再使用当前 `descriptor_sets`，且 `sampler` / `view` 存活时间长于渲染调用。
     pub unsafe fn bind_sharp_backdrop(&self, sampler: vk::Sampler, view: vk::ImageView) {
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(sampler)
             .image_view(view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        for &ds in &self.descriptor_sets {
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(ds)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)];
+            self.device.update_descriptor_sets(&write, &[]);
+        }
+        self.has_custom_sharp_backdrop.store(true, Ordering::Release);
+    }
+
+    /// 绑定全分辨率透明「玻璃夹层」内嵌图标纹理视图（`binding = 3`，`uInnerContent`）至指定并发槽位。
+    ///
+    /// # Safety
+    /// 调用方必须确保 `slot_idx % descriptor_slots` 对应的上一帧 GPU Fence 已信号，且 `sampler` / `view` 存活至本帧完成。
+    pub unsafe fn bind_inner_content_slot(
+        &self,
+        slot_idx: usize,
+        sampler: vk::Sampler,
+        view: vk::ImageView,
+    ) {
+        let slot = slot_idx % self.descriptor_sets.len();
+        let img_info = [vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let write = [vk::WriteDescriptorSet::default()
-            .dst_set(self.descriptor_set)
-            .dst_binding(2)
+            .dst_set(self.descriptor_sets[slot])
+            .dst_binding(3)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(&img_info)];
         self.device.update_descriptor_sets(&write, &[]);
-        self.has_custom_sharp_backdrop.store(true, Ordering::Release);
+        self.slot_custom_inner[slot].store(true, Ordering::Release);
+    }
+
+    /// 解除全部槽位自定义内嵌图标纹理视图并回退至 `backdrop` 占位视图（用于内嵌纹理销毁或 resize 前防悬垂句柄）。
+    ///
+    /// # Safety
+    /// 调用前必须确保 GPU 队列空闲（例如 `device_wait_idle()` 后）。
+    pub unsafe fn reset_inner_content_to_backdrop(&self, backdrop: &BackdropMipPyramid) {
+        let img_info = [vk::DescriptorImageInfo::default()
+            .sampler(backdrop.sampler)
+            .image_view(backdrop.full_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        for (idx, &ds) in self.descriptor_sets.iter().enumerate() {
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(ds)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)];
+            self.device.update_descriptor_sets(&write, &[]);
+            self.slot_custom_inner[idx].store(false, Ordering::Release);
+        }
+    }
+
+    /// 解除单个并发槽位的自定义内嵌图标纹理视图并回退至 `backdrop` 占位视图，同时清除 `slot_custom_inner[slot]` 标志。
+    ///
+    /// # Safety
+    /// 调用方必须确保 `slot_idx % descriptor_slots` 对应的上一帧 GPU Fence 已信号。
+    pub unsafe fn reset_inner_content_slot_to_backdrop(
+        &self,
+        slot_idx: usize,
+        backdrop: &BackdropMipPyramid,
+    ) {
+        let slot = slot_idx % self.descriptor_sets.len();
+        let img_info = [vk::DescriptorImageInfo::default()
+            .sampler(backdrop.sampler)
+            .image_view(backdrop.full_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_sets[slot])
+            .dst_binding(3)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&img_info)];
+        self.device.update_descriptor_sets(&write, &[]);
+        self.slot_custom_inner[slot].store(false, Ordering::Release);
     }
 
     /// 将当前帧全部可见玻璃写入 Host-Coherent SSBO 的指定分片偏移位置（推荐多帧并发时配合 frame_slot 使用）。
@@ -495,18 +595,21 @@ impl LiquidGlassRenderer {
         instance_offset: u32,
         instance_count: u32,
     ) {
-        self.record_draw_with_pointer(
+        self.record_draw_with_pointer_slot(
             cmd,
+            0,
             screen_width,
             screen_height,
             [0.0, 0.0],
             0.0,
+            false,
+            [0.0, 0.0],
             instance_offset,
             instance_count,
         );
     }
 
-    /// 携带实时光标坐标与追光权重录制单次 Instanced Draw（让玻璃边缘高光微微跟随指针偏转）。
+    /// 携带实时光标坐标与追光权重录制单次 Instanced Draw（兼容默认无夹层槽位 0 调用）。
     ///
     /// # Safety
     /// 调用方必须确保 `cmd` 已开启 Vulkan 1.3 Dynamic Rendering，且 `[instance_offset..instance_offset+instance_count)` 已写入 SSBO。
@@ -521,6 +624,39 @@ impl LiquidGlassRenderer {
         instance_offset: u32,
         instance_count: u32,
     ) {
+        self.record_draw_with_pointer_slot(
+            cmd,
+            0,
+            screen_width,
+            screen_height,
+            pointer_pos,
+            light_mix,
+            false,
+            [0.0, 0.0],
+            instance_offset,
+            instance_count,
+        );
+    }
+
+    /// 携带并发描述符槽位、`uInnerContent` 夹层状态与光标追光录制单次 Instanced Draw。
+    ///
+    /// # Safety
+    /// 调用方必须确保 `cmd` 已开启 Vulkan 1.3 Dynamic Rendering、`uBackdropMip` 与（若 `has_inner` 为真）
+    /// 槽位 `slot_idx` 绑定的 `uInnerContent` 均处于 `SHADER_READ_ONLY_OPTIMAL`。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn record_draw_with_pointer_slot(
+        &self,
+        cmd: vk::CommandBuffer,
+        slot_idx: usize,
+        screen_width: f32,
+        screen_height: f32,
+        pointer_pos: [f32; 2],
+        light_mix: f32,
+        has_inner: bool,
+        inner_uv_scale: [f32; 2],
+        instance_offset: u32,
+        instance_count: u32,
+    ) {
         let start = instance_offset as usize;
         if instance_count == 0 || start >= self.max_instances {
             return;
@@ -529,6 +665,7 @@ impl LiquidGlassRenderer {
         if safe_count == 0 {
             return;
         }
+        let slot = slot_idx % self.descriptor_sets.len();
         self.device
             .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
         self.device.cmd_bind_descriptor_sets(
@@ -536,9 +673,23 @@ impl LiquidGlassRenderer {
             vk::PipelineBindPoint::GRAPHICS,
             self.pipeline_layout,
             0,
-            &[self.descriptor_set],
+            &[self.descriptor_sets[slot]],
             &[],
         );
+
+        let safe_uv = if has_inner
+            && inner_uv_scale[0].is_finite()
+            && inner_uv_scale[1].is_finite()
+            && inner_uv_scale[0] > 0.0
+            && inner_uv_scale[1] > 0.0
+        {
+            [
+                inner_uv_scale[0].clamp(0.001, 1.0),
+                inner_uv_scale[1].clamp(0.001, 1.0),
+            ]
+        } else {
+            [0.0, 0.0]
+        };
 
         let pc = PushConstants {
             screen_size: [screen_width, screen_height],
@@ -551,6 +702,9 @@ impl LiquidGlassRenderer {
             },
             mip_lod_bias: self.mip_lod_bias,
             sharp_bicubic: if self.sharp_bicubic { 1.0 } else { 0.0 },
+            inner_uv_scale: safe_uv,
+            has_inner: if has_inner && safe_uv[0] > 0.0 { 1.0 } else { 0.0 },
+            _pad0: 0.0,
         };
         self.device.cmd_push_constants(
             cmd,

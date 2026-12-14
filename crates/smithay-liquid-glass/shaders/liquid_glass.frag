@@ -21,6 +21,7 @@ layout(std430, set = 0, binding = 1) readonly buffer GlassBuffer {
     GlassInstance instances[];
 };
 layout(set = 0, binding = 2) uniform sampler2D uBackdropSharp;
+layout(set = 0, binding = 3) uniform sampler2D uInnerContent;
 
 layout(push_constant) uniform PushConstants {
     vec2 uScreenSize;
@@ -29,6 +30,9 @@ layout(push_constant) uniform PushConstants {
     float uLightMix;
     float uMipLodBias;
     float uSharpBicubic;
+    vec2 uInnerUvScale;
+    float uHasInner;
+    float uPad0;
 } pc;
 
 layout(location = 0) in vec2 vLocalPos;
@@ -104,6 +108,19 @@ vec3 adjustSaturationAndRollOff(vec3 rgb, float saturation, float rollOff) {
 
 vec2 pxToUv(vec2 px) {
     return clamp(px / pc.uScreenSize, 0.0005, 0.9995);
+}
+
+// 玻璃夹层独立清晰图标纹理采样（支持子区复用 uv_scale 严格边界裁剪，永不渗入无效后备像素）
+vec4 sampleInnerContentPx(vec2 px) {
+    vec2 uv = px / pc.uScreenSize;
+    if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) {
+        return vec4(0.0);
+    }
+    vec2 texSize = max(vec2(textureSize(uInnerContent, 0)), vec2(1.0));
+    vec2 halfTexel = 0.5 / texSize;
+    vec2 maxUv = max(pc.uInnerUvScale - halfTexel, halfTexel);
+    vec2 scaled = clamp(uv * pc.uInnerUvScale, halfTexel, maxUv);
+    return texture(uInnerContent, scaled);
 }
 
 // 5-tap 优化 Catmull-Rom 双三次锐利采样（全分辨率 uBackdropSharp）：
@@ -183,6 +200,25 @@ vec3 sampleBackdrop(vec2 uv, float rawLod) {
         return mix(sharp, mip1, clamped);
     }
     return textureLod(uBackdropMip, uv, clamped).rgb;
+}
+
+// 7-Tap 连续光谱色散采样（对齐上游 Glisse / 3.4 光学模型）：
+// 在边缘折射带用 7 个加权采样消除 3-tap 红绿蓝分离断层，能量守恒且低功耗档位自动回退至 3-tap。
+vec3 sampleDispersed7(vec2 basePos, vec2 bend, float split, float rawLod) {
+    vec2 spread = bend * split;
+    float wide = max(rawLod, 0.0);
+    vec3 a = sampleBackdropFast(pxToUv(basePos + bend + spread), wide);
+    vec3 b = sampleBackdropFast(pxToUv(basePos + bend + spread * 0.6667), wide);
+    vec3 c = sampleBackdropFast(pxToUv(basePos + bend + spread * 0.3333), wide);
+    vec3 d = sampleBackdropFast(pxToUv(basePos + bend), wide);
+    vec3 f = sampleBackdropFast(pxToUv(basePos + bend - spread * 0.3333), wide);
+    vec3 g = sampleBackdropFast(pxToUv(basePos + bend - spread * 0.6667), wide);
+    vec3 k = sampleBackdropFast(pxToUv(basePos + bend - spread), wide);
+    return vec3(
+        (a.r + b.r * 0.6667 + c.r * 0.3333) * 0.5,
+        (b.g * 0.3333 + c.g * 0.6667 + d.g + f.g * 0.6667 + g.g * 0.3333) / 3.0,
+        (f.b * 0.3333 + g.b * 0.6667 + k.b) * 0.5
+    );
 }
 
 void main() {
@@ -270,11 +306,52 @@ void main() {
     float depth = clamp(1.0 - h, 0.0, 1.0);
     float edge = 1.0 - smoothstep(0.0, bevel * 0.42, -dist);
 
-    bool isTinted = inst.optics.x >= 0.5;
+    // 解包材质整数位（0=Clear, 1=Tinted, 2=Bezel）与玻璃夹层深度系数 innerDepth ∈ [0.0, 0.95]
+    float modeF = floor(inst.optics.x + 1e-4);
+    float innerDepth = clamp(inst.optics.x - modeF, 0.0, 0.95);
+    bool isTinted = (modeF >= 0.5) && (modeF < 1.5);
+    bool isBezel  = modeF >= 1.5;
     vec3 glass;
+    vec2 bgBend = vec2(0.0);
+    float bgRefractMax = 0.0;
+    float bgMag = 0.0;
+    float bgSplit = 0.0;
+    float topScale = smoothstep(14.0, 44.0, shortSide);
 
-    if (!isTinted) {
-        // 3A. Clear 通透水晶材质：中心凸透镜放大（Tabs/Slider/DateReel）+ 物理限幅边缘弯曲折射 + RGB 色散
+    if (isBezel) {
+        // 3C. Glisse Bezel 光学厚倒角模型（v3.4 / Carousel 端缘厚玻璃）：
+        // pull = effRefract * (1 - sqrt((2 - x) * x))，配合 7-Tap 连续光谱色散消除彩边断层
+        float mag = max(inst.params.w, 0.0);
+        vec2 magPos = centerPx + vLocalPos / (1.0 + mag * (1.0 - edge));
+        float bx = clamp(-dist / max(bevel, 1.0), 0.0, 1.0);
+        float effRefract = min(inst.params.z, shortSide * 0.48);
+        vec2 bend = -dir * effRefract * (1.0 - sqrt(max(0.0, (2.0 - bx) * bx)));
+        float split = max(inst.optics.y, 0.0) * 0.55;
+        float rawLod = mix(inst.params.x, inst.params.y, pow(edge, 1.2));
+        bgBend = bend;
+        bgRefractMax = effRefract;
+        bgMag = mag;
+        bgSplit = split;
+
+        vec3 bg;
+        if (split > 0.002 && length(bend) > 0.35) {
+            if (pc.uSharpBicubic >= 0.5) {
+                bg = sampleDispersed7(magPos, bend, split, rawLod);
+            } else {
+                float rCh = sampleBackdropFast(pxToUv(magPos + bend * (1.0 + split)), rawLod).r;
+                float gCh = sampleBackdropFast(pxToUv(magPos + bend), rawLod).g;
+                float bCh = sampleBackdropFast(pxToUv(magPos + bend * (1.0 - split)), rawLod).b;
+                bg = vec3(rCh, gCh, bCh);
+            }
+        } else {
+            bg = sampleBackdrop(pxToUv(magPos + bend), rawLod);
+        }
+        bg = adjustSaturationAndRollOff(bg, inst.extra.x, inst.extra.y);
+        float top = ((1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * (0.07 + 0.07 * topScale) + 0.01) * (1.0 - frost);
+        bg *= dim3(1.0 - vec3(1.0, 1.0, 0.72) * top);
+        glass = mix(bg, inst.tint.rgb, inst.tint.a);
+    } else if (!isTinted) {
+        // 3A. Clear 通透水晶材质：中心凸透镜放大（Tabs/Slider/Switch）+ 物理限幅边缘弯曲折射 + 7-Tap 连续色散
         // 限幅 effRefract <= 0.44 * shortSide，防止大折射率小胶囊光线越过中轴线折叠产生反向重影与 1px 锯齿压缩
         float mag = max(inst.params.w, 0.0);
         vec2 magPos = centerPx + vLocalPos / (mag * h + 1.0);
@@ -282,33 +359,85 @@ void main() {
         vec2 bend = -dir * effRefract * pow(edge, 1.45);
         float split = max(inst.optics.y, 0.0) * 0.35;
         float rawLod = mix(inst.params.x, inst.params.y, pow(edge, 1.3));
+        bgBend = bend;
+        bgRefractMax = effRefract;
+        bgMag = mag;
+        bgSplit = split;
 
         vec3 bg;
         if (split > 0.002 && edge > 0.01) {
-            // 外缘色散带使用 3×1-tap 快速采样（代替 3×5-tap=15-tap），透镜中心文字区仍享 5-tap Catmull-Rom 锐化！
-            float rCh = sampleBackdropFast(pxToUv(magPos + bend * (1.0 + split)), rawLod).r;
-            float gCh = sampleBackdropFast(pxToUv(magPos + bend), rawLod).g;
-            float bCh = sampleBackdropFast(pxToUv(magPos + bend * (1.0 - split)), rawLod).b;
-            bg = vec3(rCh, gCh, bCh);
+            if (pc.uSharpBicubic >= 0.5 && length(bend) * split > 0.25) {
+                bg = sampleDispersed7(magPos, bend, split, rawLod);
+            } else {
+                float rCh = sampleBackdropFast(pxToUv(magPos + bend * (1.0 + split)), rawLod).r;
+                float gCh = sampleBackdropFast(pxToUv(magPos + bend), rawLod).g;
+                float bCh = sampleBackdropFast(pxToUv(magPos + bend * (1.0 - split)), rawLod).b;
+                bg = vec3(rCh, gCh, bCh);
+            }
         } else {
             bg = sampleBackdrop(pxToUv(magPos + bend), rawLod);
         }
         bg = adjustSaturationAndRollOff(bg, inst.extra.x, inst.extra.y);
 
-        // 顶部摄影棚反射衰减（随 frost 减弱：静息纯白胶囊无顶暗；清澈小控件按比例收敛防顶灰）
-        float topScale = smoothstep(14.0, 44.0, shortSide);
+        // 顶部摄影棚反射衰减（随 frost 减弱：静息磨砂胶囊无顶暗；清澈小控件按比例收敛防顶灰）
         float top = ((1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * (0.09 + 0.09 * topScale) + 0.015) * (1.0 - frost);
         bg *= dim3(1.0 - vec3(1.0, 1.0, 0.72) * top);
 
-        glass = mix(bg, inst.tint.rgb, inst.tint.a);
+        // 静息磨砂胶囊中心→边缘立体渐变（对齐 tokens.ts frostCenter -> frostEdge：浅色 #f9fafc→#e2e4e9，深色 #2a2c31→#1c1d21）
+        vec3 frostTint = mix(inst.tint.rgb, inst.tint.rgb * 0.78, edge * frost * 0.75);
+        glass = mix(bg, frostTint, inst.tint.a);
     } else {
-        // 3B. Tinted 彩色实体透光玻璃：使用逻辑坐标 centerPx + vLocalPos，兼容 Swapchain 缩放与视口重映射
-        vec2 bend = -dir * min(inst.params.z * 0.5, shortSide * 0.25) * pow(edge, 1.5);
+        // 3B. Tinted 彩色实体透光玻璃（刻意保留原生合成器优势：真实底层模糊折射透边）
+        float effRefract = min(inst.params.z * 0.5, shortSide * 0.25);
+        vec2 bend = -dir * effRefract * pow(edge, 1.5);
         float tintedRawLod = max(inst.params.y, 1.4);
+        bgBend = bend;
+        bgRefractMax = effRefract;
+        bgMag = max(inst.params.w, 0.0);
+        bgSplit = max(inst.optics.y, 0.0) * 0.28;
         vec3 bg = sampleBackdropFast(pxToUv((centerPx + vLocalPos) + bend), tintedRawLod);
         glass = mix(bg, inst.tint.rgb, 1.0 - edge * 0.22);
-        float top = (1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * 0.18 + 0.02;
+        float top = (1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * (0.09 + 0.09 * topScale) + 0.015;
         glass *= dim3(1.0 - vec3(1.0, 1.0, 0.72) * top);
+    }
+
+    // 3.5 「玻璃夹层」深度折射内嵌图标层（uInnerContent）：
+    // - 严格位于背景磨砂折射之后、顶层内暗槽/菲涅尔反射/边缘高光/按压白光之前；
+    // - 按夹层深度系数 k ∈ (0.3, 0.7) 计算较浅折射偏移 b_inner = k * b_monotone、成比例放大与轻微 3D 视差，
+    //   直接从全分辨率清晰透明纹理 uInnerContent 采样（不进 13-Tap 模糊金字塔），并在边缘附带微弱 R/G/B 色散；
+    // - 单调无折叠保护：玻璃内嵌夹层距前表面仅深 k·thickness，焦散焦点位于夹层后方，因此将基振幅预限幅在
+    //   bevel 有效带宽的 0.56× 以内再乘 innerDepth，确保对任意 k ∈ (0, 0.95] 映射雅可比 f'(d) > 0 严格单调，
+    //   同时完整保留 b_inner ∝ k 的线性深度比例（杜绝大卡片/竖排按钮组边缘拉出重影与反向拖尾）。
+    if (pc.uHasInner >= 0.5 && innerDepth > 0.001) {
+        float edgeW = max(bevel * 0.42, 1.0);
+        float maxFullRefract = isBezel ? max(bevel * 0.34, 2.5) : max(edgeW * 0.56, 2.5);
+        float innerAmp = min(bgRefractMax, maxFullRefract) * innerDepth;
+        float innerRatio = (bgRefractMax > 1e-4) ? (innerAmp / bgRefractMax) : 0.0;
+        vec2 innerBend = bgBend * innerRatio;
+        float innerMag = bgMag * innerDepth;
+        vec2 innerMagPos = isBezel
+            ? (centerPx + vLocalPos / (1.0 + innerMag * (1.0 - edge)))
+            : (centerPx + vLocalPos / (innerMag * h + 1.0));
+        // 轻微物理视差：光标移动时内嵌图标随深度 k 产生 0..2px 立体景深位移（无光标测试时 uLightMix=0 严格归零）
+        vec2 parallax = clamp((centerPx - pc.uPointerPos) / max(pc.uScreenSize.x, 1.0), vec2(-0.5), vec2(0.5))
+            * (innerDepth * 3.2 * scale * clamp(pc.uLightMix, 0.0, 1.0));
+        vec2 innerBasePx = innerMagPos + innerBend + parallax;
+        float innerSplit = bgSplit * (0.45 + 0.55 * innerDepth);
+
+        if (innerSplit > 0.002 && length(innerBend) > 0.25) {
+            // 边缘微弱光谱色散（按通道精确 Premultiplied Alpha 透射混合，无黑边晕圈）
+            vec4 sr = sampleInnerContentPx(innerBasePx + innerBend * innerSplit);
+            vec4 sg = sampleInnerContentPx(innerBasePx);
+            vec4 sb = sampleInnerContentPx(innerBasePx - innerBend * innerSplit);
+            glass.r = glass.r * (1.0 - sr.a) + sr.r;
+            glass.g = glass.g * (1.0 - sg.a) + sg.g;
+            glass.b = glass.b * (1.0 - sb.a) + sb.b;
+        } else {
+            vec4 innerCol = sampleInnerContentPx(innerBasePx);
+            if (innerCol.a > 0.001) {
+                glass = glass * (1.0 - innerCol.a) + innerCol.rgb;
+            }
+        }
     }
 
     // 4. 三层内侧暗槽阴影（Inner Shading Trough）
@@ -331,7 +460,7 @@ void main() {
         glass *= dim1(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * innerStrength * 1.5);
     }
 
-    // 5. 锐利内高光线 + 6次幂菲涅尔 + 光标追光偏转（小控件按短边比例缩放线宽，保持宝石级平滑高光）
+    // 5. 锐利内高光线 + 6次幂菲涅尔 + 光标追光偏转 + 实时 MIRROR 周边环境倒影（对齐 engine.ts:1629-1652）
     if (rimIntensity > 0.001) {
         float fresnel = pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0);
         float rimW = clamp(shortSide * 0.042, 0.68, 1.25);
@@ -348,25 +477,81 @@ void main() {
         float lean   = clamp(pc.uLightMix, 0.0, 1.0) * 0.40;
         float rimDir = mix(studio, aimed, lean);
         float front  = mix(right, facing, lean);
+        float back   = mix(left, away, lean);
 
-        glass += vec3(1.0) * (rimLine * rimDir * rimIntensity + fresnel * front * 0.12 * (rimIntensity / 0.58));
+        // 实时 MIRROR 曲面镜边缘倒影：复用合成器全局 uBackdropMip（全档位可用；低功耗/软件档降为 2-tap），
+        // 深色玻璃面对彩色邻居自动映衬柔和环境彩边、面对更暗邻居自动压暗边缘，纯色底 differs == 0 零杂色。
+        vec3 rimCol = vec3(1.0);
+        if (!isTinted && frost < 0.6) {
+            float mirrorReach = clamp(shortSide * 0.55, 24.0, 96.0);
+            float mirrorDepth = max(1.0, 0.58 * min(min(halfSize.x, halfSize.y), mirrorReach));
+            float into = clamp(-dist / mirrorDepth, 0.0, 1.0);
+            if (into < 1.0) {
+                float look = mirrorReach * (1.0 - into);
+                vec2 rimAt = centerPx + p - dir * dist;
+                float insideMax = min(halfSize.x, halfSize.y);
+                float envLod = max(2.2 + pc.uMipLodBias, 0.5);
+                vec3 seen = vec3(0.0);
+                vec3 under = vec3(0.0);
+                if (pc.uSharpBicubic >= 0.5) {
+                    const float W[3] = float[3](0.25, 0.35, 0.40);
+                    for (int i = 0; i < 3; i++) {
+                        float ahead = look * (0.4 + 0.3 * float(i));
+                        seen  += textureLod(uBackdropMip, pxToUv(rimAt + dir * ahead), envLod).rgb * W[i];
+                        under += textureLod(uBackdropMip, pxToUv(rimAt - dir * min(ahead, insideMax)), envLod).rgb * W[i];
+                    }
+                } else {
+                    float a0 = look * 0.50;
+                    float a1 = look * 0.95;
+                    seen  = textureLod(uBackdropMip, pxToUv(rimAt + dir * a0), envLod).rgb * 0.45
+                          + textureLod(uBackdropMip, pxToUv(rimAt + dir * a1), envLod).rgb * 0.55;
+                    under = textureLod(uBackdropMip, pxToUv(rimAt - dir * min(a0, insideMax)), envLod).rgb * 0.45
+                          + textureLod(uBackdropMip, pxToUv(rimAt - dir * min(a1, insideMax)), envLod).rgb * 0.55;
+                }
+
+                // 背光侧与底缘反光吸收邻居色相（对齐 engine.ts:1632-1633：down*0.60, back*0.85）
+                float seenMax = max(max(seen.r, seen.g), seen.b);
+                vec3 bounce = mix(vec3(1.0), seen / max(seenMax, 1e-3), smoothstep(0.08, 0.5, seenMax));
+                rimCol = mix(vec3(1.0), bounce, down * 0.60);
+                rimCol = mix(rimCol, bounce * 0.60, back * 0.85);
+
+                // 邻居与玻璃下方底色差分（深色底增强映衬增益至 0.85，浅色底保持优雅 0.55）
+                vec3 differs = (seen - under) * 1.8;
+                float rawMuch = max(max(abs(differs.r), abs(differs.g)), abs(differs.b));
+                vec3 hue = differs / max(rawMuch, 1e-4);
+                float much = min(rawMuch, 1.0);
+                float underL = dot(under, vec3(0.2126, 0.7152, 0.0722));
+                float darkAdaptiveGain = mix(0.85, 0.55, smoothstep(0.18, 0.65, underL));
+                float mirrorWeight = clamp((1.0 - frost) / 0.4, 0.0, 1.0) * clamp(rimIntensity / 0.55, 0.0, 1.0);
+                float band = (1.0 - into) * 0.70 * smoothstep(0.0, rimW * 1.8, -dist);
+                float mirror = min(max(rimLine, band), 1.0) * much * mirrorWeight * darkAdaptiveGain;
+                glass *= 1.0 - max(-hue, 0.0) * mirror * 0.65;
+                glass += max(clamp(under + hue, 0.0, 1.0) - glass, 0.0) * mirror;
+            }
+        }
+
+        glass += rimCol * (rimLine * rimDir * rimIntensity + fresnel * front * 0.12 * (rimIntensity / 0.58));
 
         float toDiag = abs(dir.x + dir.y);
         float diagWidth = clamp(shortSide * 0.045, 0.72, 1.22);
         float along = max(-dist, 0.0) / (diagWidth * sqrt(max(1.0, toDiag)));
         if (along < 1.0) {
-            float diagStrength = 0.26 * smoothstep(14.0, 36.0, shortSide) + 0.08;
+            float diagStrength = (isBezel ? 0.34 : 0.26) * smoothstep(14.0, 36.0, shortSide) + 0.08;
             glass = mix(glass, vec3(1.0), diagStrength * (1.0 - frost * 0.7) * pow(min(1.0, toDiag), 1.5) * (1.0 - pow(along, 1.5)));
         }
     }
 
-    // 6. 按压点径向白光注入 + 整体按压柔光
+    // 6. 按压点径向白光注入（按玻璃下方真实背景亮度 pageL 连续压暗 0.16..0.30，对齐 engine.ts:505, 2396）+ 整体按压柔光
     if (inst.misc.w > 0.001) {
         float gL = max(dot(glass, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
         glass *= pow(gL, 1.0 / (1.0 + inst.misc.w)) / gL;
     }
     if (inst.light.w > 0.001) {
-        float white = inst.light.w * max(1.0 - length(p - inst.light.xy) / max(inst.light.z, 1.0), 0.0);
+        float pageLod = max(3.2 + pc.uMipLodBias, 0.5);
+        vec3 pageRgb = textureLod(uBackdropMip, pxToUv(centerPx), pageLod).rgb;
+        float pageL = dot(pageRgb, vec3(0.2126, 0.7152, 0.0722));
+        float pageFactor = mix(0.16, 0.30, smoothstep(0.25, 0.60, pageL)) / 0.30;
+        float white = inst.light.w * pageFactor * max(1.0 - length(p - inst.light.xy) / max(inst.light.z, 1.0), 0.0);
         glass = mix(glass, vec3(1.0), clamp(white, 0.0, 1.0));
     }
 

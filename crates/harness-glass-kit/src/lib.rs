@@ -23,11 +23,16 @@ pub use canvas::{
 pub use smithay_liquid_glass::FontLoadMode;
 pub use components::*;
 pub use physics::{
-    accordion_ease, cubic_bezier_y, date_reel_overdrag, input_shake_x, lerp, pressed_lens_style,
-    rubber_band_pull, smoothstep, step_spring, velocity_stretch, GlassGather, GlassTempo, Spring1D,
-    SpringParams, WobbleSpring, HOVER_X, HOVER_Y, POP_SPRING, POP_SPRING_QUICK, PRESS_SPRING,
-    TILES_SPRING_BOUNCE, TILES_SPRING_FLAT, TILES_SPRING_QUICK_BOUNCE, TILES_SPRING_QUICK_FLAT,
-    TRAVEL_SPRING,
+    accordion_ease, bud_constants, cohesion_constants, cohesion_coupling,
+    cohesion_cross_light_factor, cohesion_softness, cubic_bezier_y, date_reel_overdrag,
+    gather_constants, input_shake_x, lerp, light_constants, menu_throw_constants,
+    pressed_lens_style, pull_constants, rubber_band, rubber_band_pull, smoothstep,
+    spring_from_period, step_spring, velocity_stretch, BudChainState, BudDropletEval,
+    DropletSpring, GlassGather, GlassGlowState, GlassTempo, MenuThrowFrame, MenuThrowState,
+    PressLightState, PullState, Spring1D, SpringParams, WobbleSpring, BUD_BODY_SPRING, BUD_IN_SPRING, BUD_OUT_SPRING, CAROUSEL_ARRIVE_SPRING,
+    CAROUSEL_GLIDE_SPRING, DROPLET_IN_SPRING, DROPLET_OUT_SPRING, HOVER_X, HOVER_Y, POP_SPRING,
+    POP_SPRING_QUICK, PRESS_SPRING, TILES_SPRING_BOUNCE, TILES_SPRING_FLAT,
+    TILES_SPRING_QUICK_BOUNCE, TILES_SPRING_QUICK_FLAT, TRAVEL_SPRING,
 };
 pub use protocol_emit::{
     emit_glass_frame, BufferTransport, DmaBufClientCapabilities, CLIENT_DRM_FORMAT_ARGB8888,
@@ -104,6 +109,7 @@ mod tests {
             palette: GlassPalette::light(),
             painter: &mut painter,
             underlay: &mut underlay,
+            inner: None,
             overlay: &mut overlay,
             panels: &mut panels,
             sweep: &mut sweep,
@@ -494,6 +500,7 @@ mod tests {
             palette: GlassPalette::light(),
             painter: &mut painter,
             underlay: &mut underlay,
+            inner: None,
             overlay: &mut overlay,
             panels: &mut panels,
             sweep: &mut sweep,
@@ -548,6 +555,7 @@ mod tests {
             palette: GlassPalette::light(),
             painter: &mut painter,
             underlay: &mut underlay,
+            inner: None,
             overlay: &mut overlay,
             panels: &mut panels,
             sweep: &mut sweep,
@@ -586,12 +594,32 @@ mod tests {
 
     #[test]
     fn sweep_gather_and_run_complete_cleanly() {
+        // 1. Center Ring Gather-Before-Leave (v3.4.10: 0.25s gather keeping origin_mode = 4)
         let mut swp = GlassSweep::new(SweepOrigin::Center, [720.0, 450.0], SweepPalettePreset::Candy);
         swp.trigger_with_gather(SweepOrigin::Center, [720.0, 450.0]);
         assert!(matches!(swp.phase, SweepPhase::Gather { .. }));
-        assert_eq!(swp.to_params().origin_mode, 5, "Gather phase must emit Pass 5 mode 5");
-        // Advance past gather_duration_sec (~0.36s = 22 frames) into Run phase
-        for _ in 0..30 {
+        assert!((swp.gather_duration_sec - 0.25).abs() < 1e-4);
+        let p_dark = swp.to_params_for_surface(false);
+        assert_eq!(
+            p_dark.base_origin_mode(),
+            4,
+            "Center Gather-Before-Leave must preserve origin_mode 4"
+        );
+        assert!(!p_dark.is_light_surface());
+        assert_eq!(p_dark.progress, 0.0);
+        assert!(p_dark.lean > 0.0);
+
+        let p_light = swp.to_params_for_surface(true);
+        assert!(
+            p_light.is_light_surface(),
+            "Light surface must set SWEEP_FLAG_LIGHT_SURFACE (0x100)"
+        );
+        assert_eq!(p_light.base_origin_mode(), 4);
+        assert_eq!(p_light.palette_id(), 1, "Candy preset must map to 7-color colorful palette ID 1");
+        assert!(p_light.has_particles(), "GlassSweep must enable dynamic particles by default");
+
+        // Advance past 0.25s gather into Run phase
+        for _ in 0..20 {
             swp.step(1.0 / 60.0);
         }
         assert!(matches!(swp.phase, SweepPhase::Run));
@@ -601,6 +629,37 @@ mod tests {
         assert!(!swp.active);
         assert_eq!(swp.phase, SweepPhase::Idle);
         assert_eq!(swp.progress, 1.0);
+
+        // 2. Whole-Edge Gather-Before-Leave (v3.4.9: 0.50s gather) + PullLean (mode 5)
+        let mut edge = GlassSweep::new(SweepOrigin::Top, [720.0, 0.0], SweepPalettePreset::GlacierCyan);
+        edge.trigger_with_gather(SweepOrigin::Top, [720.0, 0.0]);
+        assert!((edge.gather_duration_sec - 0.50).abs() < 1e-4);
+        assert_eq!(edge.to_params().base_origin_mode(), 0);
+        assert_eq!(edge.to_params().palette_id(), 0, "GlacierCyan retains bespoke 4-color mode");
+        edge.set_pull_lean([720.0, 450.0], 0.8);
+        assert_eq!(
+            edge.to_params().base_origin_mode(),
+            5,
+            "PullLean must emit Pass 5 gravitational pull mode 5"
+        );
+
+        // 3. Theme Turn dual-content dissolve lifecycle (dusk=0.09, capture once, dissolve until Idle)
+        let mut tt = GlassSweep::new(SweepOrigin::Center, [1200.0, 32.0], SweepPalettePreset::Ocean);
+        tt.trigger_theme_turn([1200.0, 32.0], false);
+        let p0 = tt.to_params();
+        assert!(p0.wants_capture_prev());
+        assert!(p0.wants_dissolve_prev());
+        assert!(p0.has_particles());
+        assert_eq!(p0.palette_id(), 3);
+        assert!((p0.colors[0][3] - gather_constants::THEME_TURN_DUSK).abs() < 1e-5);
+        tt.consume_capture_flag();
+        let p1 = tt.to_params();
+        assert!(!p1.wants_capture_prev());
+        assert!(p1.wants_dissolve_prev());
+        for _ in 0..120 {
+            tt.step(1.0 / 60.0);
+        }
+        assert!(!tt.active && !tt.dissolve_prev && tt.dusk == 0.0);
     }
 
     #[test]
@@ -1129,6 +1188,7 @@ mod tests {
             palette: GlassPalette::light(),
             painter: &mut painter,
             underlay: &mut underlay,
+            inner: None,
             overlay: &mut overlay,
             panels: &mut panels,
             sweep: &mut sweep,
@@ -1150,5 +1210,440 @@ mod tests {
             "Active GlassTabs lens must use optical magnification >= 0.18 (got {})",
             lens.style.magnification
         );
+    }
+
+    #[test]
+    fn upstream_formula_alignments_and_preserved_native_enhancements() {
+        // 1. Exact iOS hyperbolic rubber_band(offset, limit, resistance = 0.55)
+        let rb = rubber_band(10.0, 10.0, 0.55);
+        let expected = 10.0 * (1.0 - 1.0 / (10.0 * 0.55 / 10.0 + 1.0));
+        assert!((rb - expected).abs() < 1e-5, "rubber_band mismatch: {rb} vs {expected}");
+        assert!((rubber_band(-10.0, 10.0, 0.55) + expected).abs() < 1e-5);
+        assert!(rubber_band(10_000.0, 10.0, 0.55) < 10.0);
+
+        // 2. Date reel overdrag uses exact upstream limit = 3.0, resistance = 0.5
+        let od = date_reel_overdrag(13.0, 0.0, 10.0);
+        let expected_od = 10.0 + 3.0 * (1.0 - 1.0 / (3.0 * 0.5 / 3.0 + 1.0)); // 11.0
+        assert!((od - expected_od).abs() < 1e-5, "date_reel_overdrag mismatch: {od} vs {expected_od}");
+
+        // 3. PullState volume-preserving 1/sqrt(s) stretch and small vs large reach
+        let mut pull_small = PullState::new();
+        for _ in 0..40 {
+            pull_small.step_pull(true, 40.0, 0.0, 44.0, 44.0, 1.0 / 60.0);
+        }
+        assert!(pull_small.x.value > 5.0 && pull_small.x.value < 11.0);
+        assert!(pull_small.stretch_x > 1.01, "pull along X must elongate X");
+        assert!(pull_small.stretch_y < 0.995, "1/sqrt(s) must compress cross-axis Y");
+
+        // 4. step_spring: target-scaled settle threshold + preserved true overdamped branch (zeta > 1.001)
+        let overdamped = SpringParams { omega: 12.0, zeta: 1.6 };
+        let mut sp = Spring1D::new(0.0, overdamped);
+        sp.set_target(500.0);
+        let mut prev = 0.0f32;
+        let mut settled = false;
+        for _ in 0..300 {
+            let moving = sp.step(1.0 / 60.0);
+            assert!(
+                sp.value >= prev - 1e-4 && sp.value <= 500.0 + 1e-3,
+                "true overdamped spring must never overshoot: prev={prev}, cur={}",
+                sp.value
+            );
+            prev = sp.value;
+            if !moving {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled && (sp.value - 500.0).abs() < 1e-4);
+
+        // 5. pressed_lens_style: aligned zero shadow at frosted rest, pure mag*pc, AND preserved 0 blur when clear
+        let at_rest = pressed_lens_style(28.0, 0.0, 1.0, 0.14, true, [1.0, 1.0]);
+        assert!(at_rest.shadow_alpha < 1e-5, "frosted rest must have zero shadow");
+        assert!(at_rest.magnification < 1e-5, "rest press=0 must have zero magnification");
+        let at_clear = pressed_lens_style(28.0, 1.0, 1.0, 0.14, true, [1.0, 1.0]);
+        assert!((at_clear.magnification - 0.14).abs() < 1e-5);
+        assert!(at_clear.shadow_alpha > 0.10);
+        assert_eq!(at_clear.blur_lod, 0.0, "preserved crisp-text 0 center blur at clear lens");
+        assert_eq!(at_clear.blur_edge, 0.0, "preserved crisp-text 0 edge blur at clear lens");
+    }
+
+    #[test]
+    fn ios26_menu_four_spring_throw_overshoots_and_rewinds() {
+        let mut throw = MenuThrowState::new(false);
+        let trigger = [20.0, 20.0, 96.0, 34.0];
+        let menu = [20.0, 60.0, 190.0, 260.0];
+        let closed = throw.evaluate(trigger, menu, 20.0, true);
+        assert!((closed.label_alpha - 1.0).abs() < 1e-4);
+        assert!(closed.content_alpha < 1e-4);
+
+        throw.set_open(true, GlassTempo::Default);
+        let mut saw_edge_overshoot = false;
+        let mut saw_content_zoom = false;
+        for _ in 0..120 {
+            throw.step(1.0 / 60.0);
+            let f = throw.evaluate(trigger, menu, 20.0, true);
+            if throw.edge_along.value > 1.03 {
+                saw_edge_overshoot = true;
+            }
+            if f.content_alpha > 0.1 && f.content_scale > 1.02 {
+                saw_content_zoom = true;
+            }
+        }
+        assert!(saw_edge_overshoot, "iOS 26 Menu reach spring (bounce=0.47) must overshoot > 1.03");
+        assert!(saw_content_zoom, "Menu content must zoom in (up to 1.22x -> 1.0x) while opening");
+        let opened = throw.evaluate(trigger, menu, 20.0, true);
+        assert!(opened.content_alpha > 0.99);
+        assert!(opened.label_alpha < 0.01);
+
+        // Close rewind
+        throw.set_open(false, GlassTempo::Default);
+        for _ in 0..120 {
+            throw.step(1.0 / 60.0);
+        }
+        let rewound = throw.evaluate(trigger, menu, 20.0, true);
+        assert!(rewound.content_alpha < 0.01);
+        assert!(rewound.label_alpha > 0.99);
+    }
+
+    #[test]
+    fn glass_counter_and_number_pop_drum_kinematics() {
+        assert!((counter_landing_wave(0.0) - 1.0).abs() < 1e-5);
+        assert!(counter_landing_wave(1.0).abs() < 1e-5);
+        assert!(counter_landing_wave(0.35) < 0.0, "landing wave must oscillate slightly past target");
+
+        let mut counter = GlassCounter::new(10, true).with_affixes("", "%");
+        assert!(!counter.is_animating());
+        counter.set_value(25);
+        assert!(counter.is_animating());
+        // Mid-flight rapid change triggers carried continuity
+        counter.step(0.05);
+        counter.set_value(42);
+        assert!(counter.is_animating());
+
+        let mut painter = KitPainter::new();
+        let mut px = Pixmap::new(220, 64).unwrap();
+        let bounds = counter.render_right_aligned(
+            &mut painter,
+            &mut px,
+            200.0,
+            16.0,
+            16.0,
+            true,
+            tiny_skia::Color::WHITE,
+        );
+        assert!(bounds.w > 12.0 && bounds.h > 12.0);
+        assert!(px.data().iter().any(|&b| b > 0), "GlassCounter must rasterize visible digits");
+
+        // Run to settle (anticipation + step + stagger + landing ~1.2s)
+        for _ in 0..120 {
+            counter.step(1.0 / 60.0);
+        }
+        assert!(!counter.is_animating(), "GlassCounter must settle cleanly");
+        assert_eq!(counter.value, 42);
+
+        // NumberPop
+        let mut pop = NumberPop::new(5);
+        pop.set_value(12);
+        assert!(pop.step(1.0 / 60.0));
+        for _ in 0..90 {
+            pop.step(1.0 / 60.0);
+        }
+        assert_eq!(pop.value, 12);
+    }
+
+    #[test]
+    fn glass_carousel_horizontal_vertical_bezel_and_budding_controls() {
+        let slides = vec![
+            CarouselSlide {
+                title: "One".into(),
+                subtitle: "First".into(),
+                tag: "A".into(),
+                accent_rgb: [0.1, 0.5, 0.9],
+                accent_secondary: [0.3, 0.3, 0.9],
+            },
+            CarouselSlide {
+                title: "Two".into(),
+                subtitle: "Second".into(),
+                tag: "B".into(),
+                accent_rgb: [0.9, 0.4, 0.1],
+                accent_secondary: [0.9, 0.2, 0.5],
+            },
+            CarouselSlide {
+                title: "Three".into(),
+                subtitle: "Third".into(),
+                tag: "C".into(),
+                accent_rgb: [0.1, 0.7, 0.5],
+                accent_secondary: [0.1, 0.5, 0.7],
+            },
+        ];
+
+        for orient in [Orientation::Horizontal, Orientation::Vertical] {
+            let mut car = GlassCarousel::new(RectF::new(10.0, 10.0, 520.0, 220.0), slides.clone())
+                .with_orientation(orient)
+                .with_bend(true);
+
+            // Arrival + budding droplet sequence
+            car.trigger_arrive();
+            assert!(car.arrive_spring.value < 0.05 && car.bud_spring.value < 0.05);
+            for _ in 0..120 {
+                car.step(1.0 / 60.0);
+            }
+            assert!(car.arrive_spring.value > 0.95);
+            assert!(car.bud_spring.value > 0.95, "Play button must bud out after arrival");
+
+            // Hit tests
+            let (play_r, pill_r, prev_r, next_r) = car.control_rects();
+            assert_eq!(car.hit_test(prev_r.center().0, prev_r.center().1), Some(CarouselHit::Prev));
+            assert_eq!(car.hit_test(next_r.center().0, next_r.center().1), Some(CarouselHit::Next));
+            assert_eq!(car.hit_test(play_r.center().0, play_r.center().1), Some(CarouselHit::PlayToggle));
+            assert!(matches!(
+                car.hit_test(pill_r.center().0, pill_r.center().1),
+                Some(CarouselHit::Dot(_))
+            ));
+
+            // Critical-damped 5 rad/s glide without overshoot
+            car.select(2);
+            let mut prev_pos = 0.0f32;
+            for _ in 0..160 {
+                car.step(1.0 / 60.0);
+                let pos = car.current_visual_pos();
+                assert!(pos >= prev_pos - 1e-3 && pos <= 2.01, "critical glide must not overshoot: {pos}");
+                prev_pos = pos;
+            }
+            assert!((car.current_visual_pos() - 2.0).abs() < 0.02);
+
+            // Rubber-band overdrag past start boundary
+            car.select(0);
+            car.glide_pos.snap(0.0);
+            car.drag_by_pixels(0.0, 400.0);
+            let over = car.current_visual_pos();
+            assert!(over < 0.0 && over > -0.45, "overdrag must be bounded by rubber_band limit 0.45: {over}");
+            car.end_drag();
+            assert_eq!(car.selected, 0);
+
+            // Rendering emits GlassMaterial::Bezel edge glass panels
+            let mut painter = KitPainter::new();
+            let mut u = Pixmap::new(600, 260).unwrap();
+            let mut o = Pixmap::new(600, 260).unwrap();
+            let mut panels = Vec::new();
+            let mut sweep = None;
+            let mut frame = GlassFrameBuilder {
+                palette: GlassPalette::light(),
+                painter: &mut painter,
+                underlay: &mut u,
+                inner: None,
+                overlay: &mut o,
+                panels: &mut panels,
+                sweep: &mut sweep,
+                pointer_pos: (100.0, 100.0),
+            };
+            car.render(&mut frame);
+            let bezel_count = panels
+                .iter()
+                .filter(|p| p.style.material == smithay_liquid_glass::GlassMaterial::Bezel)
+                .count();
+            assert_eq!(
+                bezel_count, 2,
+                "GlassCarousel with bend=true must emit 2 Glisse Bezel edge glass panels"
+            );
+        }
+    }
+
+    #[test]
+    fn phase1_pull_bud_cohesion_and_asymmetric_light_physics() {
+        // 1. PULL: weight lag proportional to longer side (0.18 + 0.0005*L), 1/sqrt(s) area conservation, release bounce overshoot
+        let mut small_pull = PullState::new();
+        let mut large_pull = PullState::new();
+        for _ in 0..4 {
+            small_pull.step_pull_with_origin(true, 40.0, 0.0, (0.0, 0.0), 48.0, 48.0, 1.0 / 60.0);
+            large_pull.step_pull_with_origin(true, 120.0, 0.0, (0.0, 0.0), 260.0, 48.0, 1.0 / 60.0);
+        }
+        let small_norm = small_pull.x.value / small_pull.x.target.max(1e-3);
+        let large_norm = large_pull.x.value / large_pull.x.target.max(1e-3);
+        assert!(
+            small_norm > large_norm + 0.05,
+            "larger button must feel heavier (more follow lag): small_norm={small_norm}, large_norm={large_norm}"
+        );
+        // Area-preserving cross-axis thinning (1/sqrt(s))
+        assert!(small_pull.stretch_x > 1.01 && small_pull.stretch_y < 0.995);
+
+        // Drift velocity contributes to stretch
+        let mut drift_pull = PullState::new();
+        drift_pull.step_pull_with_origin(true, 0.0, 0.0, (0.0, 0.0), 100.0, 40.0, 1.0 / 60.0);
+        drift_pull.step_pull_with_origin(true, 0.0, 0.0, (40.0, 0.0), 100.0, 40.0, 1.0 / 60.0);
+        assert!(drift_pull.drift_vx.abs() > 100.0 && drift_pull.stretch_x > 1.005);
+
+        // Release rebounds with real gel overshoot (release=0.5s, bounce=0.42 -> crosses below 0)
+        for _ in 0..30 {
+            small_pull.step_pull_with_origin(true, 40.0, 0.0, (0.0, 0.0), 48.0, 48.0, 1.0 / 60.0);
+        }
+        let mut min_after_release = small_pull.x.value;
+        for _ in 0..90 {
+            small_pull.step_pull_with_origin(false, 0.0, 0.0, (0.0, 0.0), 48.0, 48.0, 1.0 / 60.0);
+            min_after_release = min_after_release.min(small_pull.x.value);
+        }
+        assert!(
+            min_after_release < -0.5,
+            "PULL release (bounce=0.42) must overshoot past rest: min={min_after_release}"
+        );
+        assert!(small_pull.x.value.abs() < 0.05, "PULL must converge to rest");
+
+        // 2. BUD: 117ms body retract -> droplet 0 -> +50ms droplet 1 -> +20ms stagger -> fast BUD_IN retraction
+        let mut bud = BudChainState::new(4, false);
+        bud.set_budded(true);
+        // At t = 0.06s (< 0.117s): body retracts, zero droplets budded yet
+        for _ in 0..6 {
+            bud.step(0.01);
+        }
+        assert!(bud.body_retract() > 0.05, "body must retract during 117ms WAIT");
+        assert_eq!(bud.eval_droplet(0).scale, 0.0, "droplet 0 must wait 117ms");
+        // Advance to t = 0.14s (> 0.117s, < 0.167s): droplet 0 emerged, droplets 1..3 still waiting
+        for _ in 0..8 {
+            bud.step(0.01);
+        }
+        assert!(bud.eval_droplet(0).scale > 0.0, "droplet 0 must emerge after 117ms");
+        assert_eq!(bud.eval_droplet(1).scale, 0.0, "droplet 1 must wait extra 50ms LEAD");
+        // Advance to t = 0.25s: strict staggered wave 0 > 1 > 2 > 3
+        for _ in 0..11 {
+            bud.step(0.01);
+        }
+        let t0 = bud.eval_droplet(0).travel;
+        let t1 = bud.eval_droplet(1).travel;
+        let t2 = bud.eval_droplet(2).travel;
+        let t3 = bud.eval_droplet(3).travel;
+        assert!(
+            t0 > t1 && t1 > t2 && t2 > t3 && t3 > 0.01,
+            "BUD droplets must cascade in strict 117+50+20ms stagger: {t0:.3}, {t1:.3}, {t2:.3}, {t3:.3}"
+        );
+        // Retract with BUD_IN (31.46, 1.0): all snap back cleanly within 0.30s
+        bud.set_budded(false);
+        for _ in 0..30 {
+            bud.step(0.01);
+        }
+        assert!(bud.body_retract() < 0.02 && bud.eval_droplet(0).scale < 0.02);
+
+        // 3. LIGHT / GLOW: asymmetric rise (0.24s, bounce=0.20 -> overshoot > 1.0) vs slow fade (0.42s, zeta=1 -> never < 0)
+        let mut light = PressLightState::new();
+        light.press_at(14.0, -5.0);
+        let mut peak_rise = 0.0f32;
+        let mut steps_to_80 = 0usize;
+        for step_i in 1..=60 {
+            light.step(1.0 / 60.0);
+            peak_rise = peak_rise.max(light.glow.value);
+            if steps_to_80 == 0 && light.glow.value >= 0.80 {
+                steps_to_80 = step_i;
+            }
+        }
+        assert!(peak_rise > 1.01, "LIGHT rise (bounce=0.20) must slightly overshoot 1.0: peak={peak_rise}");
+        light.release();
+        let mut min_fade = 1.0f32;
+        let mut steps_to_20 = 0usize;
+        for step_i in 1..=90 {
+            light.step(1.0 / 60.0);
+            min_fade = min_fade.min(light.glow.value);
+            if steps_to_20 == 0 && light.glow.value <= 0.20 {
+                steps_to_20 = step_i;
+            }
+        }
+        assert!(min_fade >= -1e-4, "LIGHT fade (zeta=1.0) must never undershoot below 0: min={min_fade}");
+        assert!(
+            steps_to_20 > steps_to_80,
+            "LIGHT fade (0.42s) must be slower than rise (0.24s): rise_steps={steps_to_80}, fade_steps={steps_to_20}"
+        );
+        assert_eq!(light.local_xy, (14.0, -5.0), "press light hit point must stay locked");
+
+        // GLOW_BRIEF spikes quickly and decays smoothly
+        let mut brief = GlassGlowState::new();
+        brief.trigger_brief();
+        brief.step(0.02);
+        assert!(brief.value > 0.9, "GLOW_BRIEF must rise rapidly");
+        for _ in 0..45 {
+            brief.step(1.0 / 60.0);
+        }
+        assert!(brief.value < 0.05, "GLOW_BRIEF must fade out cleanly");
+
+        // 4. COHESION: dynamic coupling and 0.07 cross-bridge light decay (1/3 at half_h)
+        assert_eq!(cohesion_coupling(8.0, 40.0), (0.0, 0.0));
+        let (mk, joined) = cohesion_coupling(2.0, 40.0);
+        assert!(mk > 5.0 && (joined - 1.0).abs() < 1e-4);
+        let c0 = cohesion_cross_light_factor(0.0, 20.0, 1.0);
+        let c_half = cohesion_cross_light_factor(20.0, 20.0, 1.0);
+        assert!((c0 - cohesion_constants::LIGHT).abs() < 1e-5);
+        assert!(
+            (c_half - cohesion_constants::LIGHT / 3.0).abs() < 1e-4,
+            "cross-bridge light must attenuate to 1/3 at half_h: {c_half}"
+        );
+
+        // Close pair merges into 1 panel with conducted glow; far pair splits into 2 separate panels
+        let (mut painter, mut u, mut o) = make_test_pixmaps();
+        let mut panels = Vec::new();
+        let mut sweep = None;
+        let mut frame = GlassFrameBuilder {
+            palette: GlassPalette::light(),
+            painter: &mut painter,
+            underlay: &mut u,
+            inner: None,
+            overlay: &mut o,
+            panels: &mut panels,
+            sweep: &mut sweep,
+            pointer_pos: (0.0, 0.0),
+        };
+        let mut b_left = GlassButton::clear("Copy", RectF::new(20.0, 20.0, 100.0, 40.0), ControlSize::Md, 0.1);
+        let b_right_close = GlassButton::clear("Paste", RectF::new(124.0, 20.0, 100.0, 40.0), ControlSize::Md, 0.1);
+        b_left.set_pressed(true, Some((70.0, 40.0)));
+        for _ in 0..10 {
+            b_left.step(1.0 / 60.0);
+        }
+        GlassButton::render_cohesion_pair(&b_left, &b_right_close, 12.0, &mut frame);
+        assert_eq!(frame.panels.len(), 1, "close cohesion pair must merge into 1 bridged glass panel");
+        assert!(frame.panels[0].style.press_light[3] > 0.15);
+
+        frame.panels.clear();
+        let b_right_far = GlassButton::clear("Far", RectF::new(200.0, 20.0, 100.0, 40.0), ControlSize::Md, 0.1);
+        GlassButton::render_cohesion_pair(&b_left, &b_right_far, 12.0, &mut frame);
+        assert_eq!(frame.panels.len(), 2, "pulled-apart cohesion pair must cleanly snap into 2 glass panels");
+    }
+
+    #[test]
+    fn phase3_gather_exact_360_220_1100_decelerating_timeline() {
+        let mut g = GlassGather::new([720.0, 450.0]);
+        g.trigger_with_dusk([720.0, 450.0], gather_constants::THEME_TURN_DUSK);
+        assert!(g.active);
+        assert!((g.dusk - 0.09).abs() < 1e-5);
+
+        // 1) t = 180ms（360ms 收拢中点）：ease(0.5)*0.5 = 0.25，涟漪未起
+        g.step(0.18);
+        assert!((g.lean - 0.25).abs() < 1e-3, "mid-gather lean expected ~0.25, got {}", g.lean);
+        assert_eq!(g.ripple_progress, 0.0);
+
+        // 2) t = 360ms（收拢顶峰）
+        g.step(0.18);
+        assert!(g.lean > 0.99, "peak gather lean expected ~1.0, got {}", g.lean);
+
+        // 3) t = 470ms（释放后 110ms = release/2）：二次衰减 (1 - 0.5)^2 = 0.25
+        g.step(0.11);
+        assert!(
+            (g.lean - 0.25).abs() < 0.02,
+            "quadratic 220ms release at half-way expected ~0.25, got {}",
+            g.lean
+        );
+        let front_early = g.front_norm();
+        assert!(front_early > 0.25 && g.ring_strength() > 0.3);
+
+        // 4) t = 910ms（释放后 550ms = 1100ms 涟漪中点 k=0.5）：
+        // 减速前沿 0.08 + 0.92*(1 - 0.5^2.4) ≈ 0.826 >> 0.54（明显前快后慢）
+        g.step(0.44);
+        assert!(g.lean < 1e-4, "lean must be fully released after 220ms");
+        let front_mid = g.front_norm();
+        assert!(
+            front_mid > 0.80 && front_mid < 0.86,
+            "decelerating front at k=0.5 expected ~0.826, got {front_mid}"
+        );
+
+        // 5) 超过 1460ms（360 + 1100）自动归零停机
+        g.step(0.60);
+        assert!(!g.active);
+        assert_eq!(g.lean, 0.0);
+        assert_eq!(g.ripple_progress, 0.0);
     }
 }

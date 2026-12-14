@@ -4,7 +4,7 @@
 
 use harness_glass_kit::{
     ActionPhase, ControlSize, GlassButton, GlassCard, GlassFrameBuilder, GlassGather, GlassSweep,
-    KitPainter, RectF, SweepOrigin, SweepPalettePreset,
+    IconKind, KitPainter, RectF, SweepOrigin, SweepPalettePreset,
 };
 use smithay_liquid_glass::PendingGlassPanel;
 use tiny_skia::{Color, GradientStop, Pixmap, Point};
@@ -39,6 +39,10 @@ pub struct GalleryConfig {
     pub sweep_progress: f32,
     pub sweep_dusk: f32,
     pub gather_mode: bool,
+    /// 可选波浪附加动画开关（默认 `false` 关闭；关闭时切主题直接瞬间切换且 Pass 5 / `uPrevFrame` 零开销）
+    pub wave_effects_enabled: bool,
+    /// 全局双内容主题切换波浪转场（仅当 `wave_effects_enabled == true` 且触发 Theme Turn 时生效）
+    pub theme_turn_sweep: GlassSweep,
     /// `true` = 交互式实时窗口（跑马灯/弹簧由真实时间步进与鼠标手势驱动）；`false` = 确定性回归/截帧模式
     pub live_interactive: bool,
     pub viewport_w: f32,
@@ -57,10 +61,16 @@ impl Default for GalleryConfig {
             page: GalleryPage::Controls,
             anim_t: 0.45,
             sweep_origin: SweepOrigin::Top,
-            sweep_palette: SweepPalettePreset::GlacierCyan,
+            sweep_palette: SweepPalettePreset::Candy,
             sweep_progress: 0.46,
             sweep_dusk: 0.0,
             gather_mode: false,
+            wave_effects_enabled: false,
+            theme_turn_sweep: GlassSweep::new(
+                SweepOrigin::Center,
+                [1280.0, 41.0],
+                SweepPalettePreset::Ocean,
+            ),
             live_interactive: false,
             viewport_w: 1440.0,
             viewport_h: 900.0,
@@ -283,10 +293,10 @@ fn draw_header(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
 
     if !lay.header_compact {
         let title_w = (lay.nav_rects[0].1.x - lay.stage_x - 16.0).max(200.0);
-        let title_sz = if title_w < 540.0 { 14.0 } else { 16.0 };
+        let title_sz = if title_w < 540.0 { 14.0 } else { 15.5 };
         frame.painter.draw_text_left(
             frame.overlay,
-            "LIQUID GLASS KIT — 21/21 COMPONENTS (WAYLAND + VULKAN 1.3)",
+            "LIQUID GLASS KIT — 23/23 COMPONENTS (WAYLAND + VULKAN 1.3)",
             lay.stage_x,
             20.0,
             title_w,
@@ -296,31 +306,32 @@ fn draw_header(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
         );
         frame.painter.draw_text_left(
             frame.overlay,
-            "Wayland v3 (z_glass_shell_v1) · Vulkan 1.3 · 256B std430 SDF Metaballs · 13-Tap Compute Mip · Dual Surface",
+            "Wayland v4 (z_glass_shell_v1) · Glass Sandwich · pageL Dark Optics · MIRROR Rim · [T] Theme · [W] Wave",
             lay.stage_x,
             43.0,
             title_w,
-            11.5,
+            11.0,
             false,
             frame.palette.ink_secondary,
         );
     } else {
+        let compact_title_w = (lay.theme_toggle_rect.x - lay.stage_x - 12.0).max(160.0);
         frame.painter.draw_text_left(
             frame.overlay,
-            "LIQUID GLASS KIT — 21/21 COMPONENTS (WAYLAND + VULKAN 1.3)",
+            "LIQUID GLASS KIT — 23/23 COMPONENTS",
             lay.stage_x,
             12.0,
-            lay.stage_w,
-            14.5,
+            compact_title_w,
+            14.0,
             true,
             frame.palette.ink_primary,
         );
         frame.painter.draw_text_left(
             frame.overlay,
-            "Wayland v3 · Vulkan 1.3 · Responsive Layout · Scroll with Wheel / PgUp / PgDn",
+            "Wayland v4 · Vulkan 1.3 · [T] Theme · [W] Wave",
             lay.stage_x,
             34.0,
-            lay.stage_w,
+            compact_title_w,
             11.0,
             false,
             frame.palette.ink_secondary,
@@ -336,6 +347,29 @@ fn draw_header(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
         };
         btn.render(frame);
     }
+
+    // 实时主题切换按钮（浅色/深色；Wave Off 时瞬间切换，Wave On 时触发双内容波浪翻面 Theme Turn）
+    let theme_btn = if light {
+        GlassButton::clear("Light", lay.theme_toggle_rect, ControlSize::Sm, 0.14)
+            .with_icon(IconKind::Sun)
+    } else {
+        GlassButton::clear("Dark", lay.theme_toggle_rect, ControlSize::Sm, 0.16)
+            .with_icon(IconKind::Moon)
+    };
+    theme_btn.render(frame);
+
+    // 可选波浪附加动画开关（默认关闭 Wave: Off）
+    let wave_btn = if cfg.wave_effects_enabled {
+        GlassButton::tinted(
+            "Wave: On",
+            lay.wave_toggle_rect,
+            ControlSize::Sm,
+            frame.palette.accent_green,
+        )
+    } else {
+        GlassButton::clear("Wave: Off", lay.wave_toggle_rect, ControlSize::Sm, 0.12)
+    };
+    wave_btn.render(frame);
 }
 
 fn draw_scrollbar(frame: &mut GlassFrameBuilder, lay: &GalleryLayout) {
@@ -410,11 +444,14 @@ pub fn render_gallery_page_static(frame: &mut GlassFrameBuilder, cfg: &GalleryCo
     // 裁剪落在内容可视带外或滑入吸顶页眉的静态玻璃面板
     clip_panels_to_content_band(frame.panels, 0, lay.header_h, lay.viewport_h, scrolled);
 
-    // 若已向下滚动，先清空页眉带像素再绘制吸顶页眉，彻底阻断卡片文字穿透导航栏
+    // 若已向下滚动，先清空页眉带像素（含夹层 inner）再绘制吸顶页眉，彻底阻断卡片图文穿透导航栏
     if scrolled {
         let scale = frame.painter.scale().max(1.0);
         let strip_h = ((lay.header_h * scale).ceil() as u32).min(frame.overlay.height());
         clear_top_strip(frame.underlay, strip_h);
+        if let Some(ref mut ipx) = frame.inner {
+            clear_top_strip(ipx, strip_h);
+        }
         clear_top_strip(frame.overlay, strip_h);
     }
 
@@ -434,8 +471,14 @@ pub fn render_gallery_page_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryC
         let strip_h = ((lay.header_h * scale).ceil() as u32).min(frame.overlay.height()) as usize;
         let bytes = strip_h * frame.overlay.width() as usize * 4;
         if bytes > 0 {
+            let hi = frame
+                .inner
+                .as_deref()
+                .filter(|p| p.data().len() >= bytes)
+                .map(|p| p.data()[..bytes].to_vec());
             Some((
                 frame.underlay.data()[..bytes].to_vec(),
+                hi,
                 frame.overlay.data()[..bytes].to_vec(),
             ))
         } else {
@@ -452,9 +495,19 @@ pub fn render_gallery_page_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryC
         GalleryPage::Sweep => render_page_sweep_dynamic(frame, cfg),
     };
 
-    if let Some((hu, ho)) = saved_header {
+    // 跨页全局 Theme Turn 双内容波浪翻面（仅在用户主动开启 wave_effects_enabled 时发射 Pass 5）
+    if cfg.wave_effects_enabled && cfg.theme_turn_sweep.active {
+        cfg.theme_turn_sweep.render(frame);
+    }
+
+    if let Some((hu, hi, ho)) = saved_header {
         let bytes = hu.len();
         frame.underlay.data_mut()[..bytes].copy_from_slice(&hu);
+        if let (Some(ipx), Some(hi_bytes)) = (frame.inner.as_deref_mut(), hi) {
+            if ipx.data().len() >= bytes {
+                ipx.data_mut()[..bytes].copy_from_slice(&hi_bytes);
+            }
+        }
         frame.overlay.data_mut()[..bytes].copy_from_slice(&ho);
     }
 
@@ -703,13 +756,13 @@ fn render_page_controls_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfi
         stage.bg_v.render(frame);
     }
 
-    // --- Row 2: Card A (#4 Tabs + #5 Badge) ---
+    // --- Row 2: Card A (#4 Tabs + #5 Badge + #22 Counter) ---
     if lay.is_card_visible(p1.ca) {
         draw_section_card_bg(
             frame,
             p1.ca,
-            "#4 GlassTabs (H/V/Icons) & #5 GlassBadge",
-            "Click or drag Tabs (pure optical lens magnification) · Hover/click Badges",
+            "#4 GlassTabs · #5 Badge · #22 Counter",
+            "Click/drag Tabs to spin #22 Counter drum · Hover/click Badges",
         );
         stage.tabs_icons.render(frame);
         frame.painter.draw_text_left(
@@ -910,6 +963,27 @@ fn render_page_controls_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryConf
             p1.badges[0].y - 6.0,
             b_right - b_left,
             p1.badges[0].h + 12.0,
+        ));
+
+        let cnt_col = if frame.palette.is_light() {
+            Color::from_rgba8(14, 116, 144, 245)
+        } else {
+            Color::from_rgba8(56, 189, 248, 248)
+        };
+        let cnt_rect = stage.p1_tabs_counter.render_right_aligned(
+            frame.painter,
+            frame.overlay,
+            p1.ca.x + p1.ca.w - 18.0,
+            p1.ca.y + 9.0,
+            14.5,
+            true,
+            cnt_col,
+        );
+        dirty.push(RectF::new(
+            cnt_rect.x - 4.0,
+            cnt_rect.y - 4.0,
+            cnt_rect.w + 8.0,
+            cnt_rect.h + 8.0,
         ));
     }
 
@@ -1117,8 +1191,8 @@ fn render_page_overlays_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfi
         draw_section_card_bg(
             frame,
             p2.c4,
-            "#14 GlassMenu",
-            "Click Checkbox / Light-Dark Theme Radio / Submenu",
+            "#14 GlassMenu (iOS 26 4-Spring Throw)",
+            "Click Menu pill to throw open · Checkbox / Theme / Submenu",
         );
         KitPainter::fill_gradient_rounded_rect(
             frame.underlay,
@@ -1445,15 +1519,24 @@ fn render_page_surfaces_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfi
             .render(frame);
         }
     }
+
+    if lay.is_card_visible(p3.c_carousel) {
+        draw_section_card_bg(
+            frame,
+            p3.c_carousel,
+            "#23 GlassCarousel — Horizontal & Vertical · Glisse Bezel Edge Glass · Budding Controls",
+            "Drag slides with iOS rubber-band overdrag · Click arrows, dots, play droplet, or wheel over track",
+        );
+    }
 }
 
-/// Page 3 动态层：仅重绘滚动跑马灯 + 3 枚 GlassCard + 双交互式 GlassDateReel（无人工微抖）
+/// Page 3 动态层：仅重绘滚动跑马灯 + 3 枚 GlassCard + 双交互式 GlassDateReel + 双向 GlassCarousel
 fn render_page_surfaces_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) -> Vec<RectF> {
     let t = cfg.anim_t;
     let lay = &cfg.layout;
     let p3 = &lay.p3;
     let stage = &cfg.stage;
-    let mut dirty = Vec::with_capacity(2);
+    let mut dirty = Vec::with_capacity(3);
 
     if lay.is_card_visible(p3.c_cards) {
         GlassCard::paint_marquee_pills_underlay(
@@ -1490,6 +1573,17 @@ fn render_page_surfaces_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryConf
             p3.c_reel.y + 54.0,
             p3.c_reel.w - 28.0,
             p3.c_reel.h - 62.0,
+        ));
+    }
+
+    if lay.is_card_visible(p3.c_carousel) {
+        stage.carousel_h.render(frame);
+        stage.carousel_v.render(frame);
+        dirty.push(RectF::new(
+            p3.c_carousel.x + 12.0,
+            p3.c_carousel.y + 48.0,
+            p3.c_carousel.w - 24.0,
+            p3.c_carousel.h - 52.0,
         ));
     }
 
@@ -1556,7 +1650,9 @@ fn render_page_sweep_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) 
     stage.p4_trigger_btn.render(frame);
 
     let mut toast = stage.p4_toast.clone();
-    toast.message = if cfg.gather_mode {
+    toast.message = if !cfg.wave_effects_enabled {
+        "Wave Effects: OFF (Optional)".into()
+    } else if cfg.gather_mode {
         "Pass 5 Page Gather + Ripple".into()
     } else {
         "Pass 5 Wave Sweep Active".into()
@@ -1564,41 +1660,58 @@ fn render_page_sweep_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) 
     toast.render(frame);
 }
 
-/// Page 4 动态层：发射 Pass 5 GPU 色波/汇聚参数 + 仅更新底部 1 行进度文字
+/// Page 4 动态层：仅在 `cfg.wave_effects_enabled` 开启时发射 Pass 5 GPU 色波/汇聚参数 + 更新底部 1 行状态文字
 fn render_page_sweep_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) -> Vec<RectF> {
     let lay = &cfg.layout;
     let p4 = &lay.p4;
     let stage = &cfg.stage;
-    if stage.p4_live_playing {
-        if cfg.gather_mode {
-            frame.set_sweep(stage.p4_live_gather.to_wave_params());
+    let is_light = frame.palette.is_light();
+    if cfg.wave_effects_enabled {
+        if stage.p4_live_playing {
+            if cfg.gather_mode {
+                frame.set_sweep(stage.p4_live_gather.to_wave_params_for_surface(is_light));
+            } else {
+                stage.p4_live_sweep.render(frame);
+            }
+        } else if cfg.gather_mode {
+            let (tx, ty) = p4.toast.center();
+            let mut gather = GlassGather::new([tx, ty]);
+            gather.set_manual([tx, ty], 0.85, cfg.sweep_progress, cfg.sweep_dusk);
+            frame.set_sweep(gather.to_wave_params_for_surface(is_light));
         } else {
-            stage.p4_live_sweep.render(frame);
+            let origin_px = lay.sweep_origin_px(cfg.sweep_origin);
+            let mut sweep = GlassSweep::new(cfg.sweep_origin, origin_px, cfg.sweep_palette);
+            sweep.dusk = cfg.sweep_dusk;
+            sweep.set_static_progress(cfg.sweep_progress);
+            sweep.render(frame);
         }
-    } else if cfg.gather_mode {
-        let (tx, ty) = p4.toast.center();
-        let mut gather = GlassGather::new([tx, ty]);
-        gather.set_manual([tx, ty], 0.85, cfg.sweep_progress, cfg.sweep_dusk);
-        frame.set_sweep(gather.to_wave_params());
-    } else {
-        let origin_px = lay.sweep_origin_px(cfg.sweep_origin);
-        let mut sweep = GlassSweep::new(cfg.sweep_origin, origin_px, cfg.sweep_palette);
-        sweep.dusk = cfg.sweep_dusk;
-        sweep.set_static_progress(cfg.sweep_progress);
-        sweep.render(frame);
     }
 
-    let status = if cfg.gather_mode {
+    let surface_tag = if is_light { "Light Surface" } else { "Dark Surface" };
+    let status = if !cfg.wave_effects_enabled {
         format!(
-            "#21 GlassGather (Pass 5 Mode 5) — Gravitational Page Lean + Outward Ripple ({:.0}%)  |  Click anywhere to ripple",
+            "#21 Wave Effects: OFF (Optional · {surface_tag})  |  Click 'Wave: Off' in header or press [W] to enable Pass 5 waves"
+        )
+    } else if cfg.gather_mode {
+        format!(
+            "#21 GlassGather (Pass 5 Mode 5 · {surface_tag}) — Gravitational Page Lean + Outward Ripple ({:.0}%)  |  Click anywhere to ripple",
             cfg.sweep_progress * 100.0
         )
     } else {
+        let phase_tag = if stage.p4_live_playing {
+            match stage.p4_live_sweep.phase {
+                harness_glass_kit::SweepPhase::Gather { lean } => {
+                    format!("Gathering {:.0}%", lean * 100.0)
+                }
+                _ => format!("Progress: {:.0}%", cfg.sweep_progress * 100.0),
+            }
+        } else {
+            format!("Progress: {:.0}%", cfg.sweep_progress * 100.0)
+        };
         format!(
-            "#21 GlassSweep — 4-Color Refractive Wave  |  Origin: {:?}  |  Palette: {:?}  |  Progress: {:.0}%  |  Click stage for Ring Wave",
+            "#21 GlassSweep ({surface_tag}) — Origin: {:?}  |  Palette: {:?}  |  {phase_tag}  |  Click stage for Ring Wave",
             cfg.sweep_origin,
             cfg.sweep_palette,
-            cfg.sweep_progress * 100.0
         )
     };
     let status_x = p4.hero.x + 28.0;
@@ -1686,6 +1799,7 @@ mod tests {
                             palette,
                             painter,
                             underlay: u,
+                        inner: None,
                             overlay: o,
                             panels: p,
                             sweep: &mut static_sweep,
@@ -1698,6 +1812,7 @@ mod tests {
                             palette,
                             painter,
                             underlay: u,
+                        inner: None,
                             overlay: o,
                             panels: p,
                             sweep: sw,
@@ -1711,6 +1826,7 @@ mod tests {
                             palette,
                             painter,
                             underlay: u,
+                        inner: None,
                             overlay: o,
                             panels: p,
                             sweep: &mut ts,
@@ -1731,6 +1847,7 @@ mod tests {
                         palette,
                         painter: &mut painter,
                         underlay: &mut u_fresh,
+                        inner: None,
                         overlay: &mut o_fresh,
                         panels: &mut panels_fresh,
                         sweep: &mut sweep_f,
@@ -1828,6 +1945,7 @@ mod tests {
                                 palette,
                                 painter,
                                 underlay: u,
+                        inner: None,
                                 overlay: o,
                                 panels: p,
                                 sweep: &mut ss,
@@ -1840,6 +1958,7 @@ mod tests {
                                 palette,
                                 painter,
                                 underlay: u,
+                        inner: None,
                                 overlay: o,
                                 panels: p,
                                 sweep: sw,
@@ -1853,6 +1972,7 @@ mod tests {
                                 palette,
                                 painter,
                                 underlay: u,
+                        inner: None,
                                 overlay: o,
                                 panels: p,
                                 sweep: &mut ts,
@@ -1872,6 +1992,7 @@ mod tests {
                             palette,
                             painter: &mut painter,
                             underlay: &mut u_fresh,
+                        inner: None,
                             overlay: &mut o_fresh,
                             panels: &mut panels_fresh,
                             sweep: &mut sweep_f,
@@ -1903,6 +2024,36 @@ mod tests {
     }
 
     #[test]
+    fn wave_effects_default_off_emits_no_sweep_pass5() {
+        let mut painter = KitPainter::new();
+        let palette = GlassPalette::dark();
+        let mut cfg = GalleryConfig::default();
+        assert!(!cfg.wave_effects_enabled, "GalleryConfig must default wave_effects_enabled = false");
+        cfg.set_page(GalleryPage::Sweep);
+
+        let mut u = Pixmap::new(1440, 900).unwrap();
+        let mut o = Pixmap::new(1440, 900).unwrap();
+        let mut panels = Vec::with_capacity(32);
+        let mut sweep = None;
+        let mut frame = GlassFrameBuilder {
+            palette,
+            painter: &mut painter,
+            underlay: &mut u,
+            inner: None,
+            overlay: &mut o,
+            panels: &mut panels,
+            sweep: &mut sweep,
+            pointer_pos: (500.0, 240.0),
+        };
+        render_gallery_page_static(&mut frame, &cfg);
+        let _ = render_gallery_page_dynamic(&mut frame, &cfg);
+        assert!(
+            sweep.is_none(),
+            "Page 4 must emit zero Pass 5 SweepWaveParams while wave_effects_enabled == false"
+        );
+    }
+
+    #[test]
     fn sweep_continuous_animation_separates_layers_and_never_retains_stale_frames() {
         let mut painter = KitPainter::new();
         let palette = GlassPalette::dark();
@@ -1910,6 +2061,7 @@ mod tests {
             sweep_origin: SweepOrigin::Center,
             sweep_palette: SweepPalettePreset::GlacierCyan,
             sweep_progress: 0.08,
+            wave_effects_enabled: true,
             ..Default::default()
         };
         cfg.set_page(GalleryPage::Sweep);
@@ -1967,6 +2119,7 @@ mod tests {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: &mut ss,
@@ -1980,6 +2133,7 @@ mod tests {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: sw,
@@ -1994,6 +2148,7 @@ mod tests {
                         palette,
                         painter,
                         underlay: u,
+                        inner: None,
                         overlay: o,
                         panels: p,
                         sweep: &mut ts,
@@ -2026,6 +2181,7 @@ mod tests {
                     palette,
                     painter: &mut painter,
                     underlay: &mut u_f,
+                    inner: None,
                     overlay: &mut o_f,
                     panels: &mut p_f,
                     sweep: &mut sw_f,
@@ -2075,6 +2231,7 @@ mod tests {
                     palette,
                     painter,
                     underlay: u,
+                        inner: None,
                     overlay: o,
                     panels: p,
                     sweep: &mut ts,
@@ -2098,6 +2255,7 @@ mod tests {
                 palette,
                 painter: &mut painter,
                 underlay: &mut u_f,
+                    inner: None,
                 overlay: &mut o_f,
                 panels: &mut p_f,
                 sweep: &mut sw_f,
@@ -2163,6 +2321,7 @@ mod tests {
                             palette,
                             painter,
                             underlay: u,
+                        inner: None,
                             overlay: o,
                             panels: p,
                             sweep: &mut dummy,
@@ -2175,6 +2334,7 @@ mod tests {
                             palette,
                             painter,
                             underlay: u,
+                        inner: None,
                             overlay: o,
                             panels: p,
                             sweep: sw,
@@ -2188,6 +2348,7 @@ mod tests {
                             palette,
                             painter,
                             underlay: u,
+                        inner: None,
                             overlay: o,
                             panels: p,
                             sweep: &mut dummy,
@@ -2219,6 +2380,7 @@ mod tests {
                     palette,
                     painter: &mut painter,
                     underlay: &mut u_fresh,
+                        inner: None,
                     overlay: &mut o_fresh,
                     panels: &mut p_fresh,
                     sweep: &mut sw_f,
@@ -2251,6 +2413,162 @@ mod tests {
                 right_half_ink > 5_000,
                 "HiDPI 2x overlay must populate full 2372px width (found {right_half_ink} opaque pixels past x=1186)"
             );
+        }
+    }
+
+    #[test]
+    fn retained_cache_three_pixmap_inner_layer_bit_exact_1x_and_2x() {
+        let palette = GlassPalette::light();
+        let mut painter = KitPainter::new();
+
+        for (page, scale, lw, lh, scroll_y) in [
+            (GalleryPage::Controls, 1u32, 1280u32, 820u32, 0.0f32),
+            (GalleryPage::Surfaces, 2u32, 960u32, 680u32, 140.0f32),
+        ] {
+            let pw = lw * scale;
+            let ph = lh * scale;
+            let mut cfg = GalleryConfig::default();
+            cfg.set_page(page);
+            cfg.anim_t = 0.35;
+            cfg.relayout(lw as f32, lh as f32);
+            let _ = cfg.scroll_to(scroll_y);
+            cfg.stage
+                .sync_initial_state(palette, cfg.anim_t, cfg.sweep_origin, cfg.gather_mode);
+
+            let mut cache = RetainedLayerCache::new(true);
+            let mut tracker = InvalidationTracker::new(lw, lh, scale as f32);
+            let mut u_c = Pixmap::new(pw, ph).unwrap();
+            let mut i_c = Pixmap::new(pw, ph).unwrap();
+            let mut o_c = Pixmap::new(pw, ph).unwrap();
+            let mut p_c = Vec::new();
+
+            let mut u_f = Pixmap::new(pw, ph).unwrap();
+            let mut i_f = Pixmap::new(pw, ph).unwrap();
+            let mut o_f = Pixmap::new(pw, ph).unwrap();
+            let mut p_f = Vec::new();
+
+            for step in 0..2 {
+                cfg.anim_t = 0.25 + step as f32 * 0.25;
+                cfg.stage.sync_initial_state(
+                    palette,
+                    cfg.anim_t,
+                    cfg.sweep_origin,
+                    cfg.gather_mode,
+                );
+                if step == 1 {
+                    tracker.bump(InvalidationDomain::Dynamic);
+                }
+                let tr = TransientOverlayState {
+                    cursor_visible: true,
+                    cursor_pos: (260.0 + step as f32 * 40.0, 210.0),
+                    tooltip: None,
+                    drag_preview: None,
+                    transition_alpha: 0.0,
+                };
+                let mut sw_c = None;
+                let res = {
+                    let _sg = painter.push_scale(scale as f32);
+                    cache.render_three_layers_with_inner(
+                        &mut painter,
+                        tracker.static_stamp(),
+                        tracker.dynamic_version(),
+                        tracker.transient_version(),
+                        &mut u_c,
+                        &mut i_c,
+                        &mut o_c,
+                        &mut p_c,
+                        &mut sw_c,
+                        |painter, u, inn, o, p| {
+                            let mut ss = None;
+                            let mut sf = GlassFrameBuilder {
+                                palette,
+                                painter,
+                                underlay: u,
+                                inner: Some(inn),
+                                overlay: o,
+                                panels: p,
+                                sweep: &mut ss,
+                                pointer_pos: tr.cursor_pos,
+                            };
+                            render_gallery_page_static(&mut sf, &cfg);
+                        },
+                        |painter, u, inn, o, p, sw| {
+                            let mut df = GlassFrameBuilder {
+                                palette,
+                                painter,
+                                underlay: u,
+                                inner: Some(inn),
+                                overlay: o,
+                                panels: p,
+                                sweep: sw,
+                                pointer_pos: tr.cursor_pos,
+                            };
+                            render_gallery_page_dynamic(&mut df, &cfg)
+                        },
+                        |painter, u, inn, o, p| {
+                            let mut ts = None;
+                            let mut tf = GlassFrameBuilder {
+                                palette,
+                                painter,
+                                underlay: u,
+                                inner: Some(inn),
+                                overlay: o,
+                                panels: p,
+                                sweep: &mut ts,
+                                pointer_pos: tr.cursor_pos,
+                            };
+                            render_gallery_page_transient(&mut tf, &tr)
+                        },
+                    )
+                };
+                if step == 1 {
+                    assert!(
+                        res.static_hit,
+                        "step 1 must hit static 3-pixmap cache on {page:?} scale={scale}"
+                    );
+                }
+
+                u_f.data_mut().fill(0);
+                i_f.data_mut().fill(0);
+                o_f.data_mut().fill(0);
+                p_f.clear();
+                let mut sw_f = None;
+                {
+                    let _sg = painter.push_scale(scale as f32);
+                    let mut f = GlassFrameBuilder {
+                        palette,
+                        painter: &mut painter,
+                        underlay: &mut u_f,
+                        inner: Some(&mut i_f),
+                        overlay: &mut o_f,
+                        panels: &mut p_f,
+                        sweep: &mut sw_f,
+                        pointer_pos: tr.cursor_pos,
+                    };
+                    render_gallery_page_all_three(&mut f, &cfg, &tr);
+                }
+
+                assert_eq!(u_c.data(), u_f.data(), "underlay mismatch on {page:?} scale={scale}");
+                assert_eq!(i_c.data(), i_f.data(), "inner mismatch on {page:?} scale={scale}");
+                assert_eq!(o_c.data(), o_f.data(), "overlay mismatch on {page:?} scale={scale}");
+                assert_eq!(p_c.len(), p_f.len());
+                // 验证夹层位图非空且存在带 inner_depth > 0 的面板
+                let inner_non_zero = i_c
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| px[3] > 20)
+                    .count();
+                assert!(
+                    inner_non_zero > 500,
+                    "{page:?} scale={scale} must paint embedded icons into inner pixmap (found {inner_non_zero})"
+                );
+                assert!(
+                    p_c.iter().any(|p| p.style.inner_depth > 0.3),
+                    "{page:?} scale={scale} must emit glass panels with inner_depth > 0.3"
+                );
+            }
         }
     }
 }
