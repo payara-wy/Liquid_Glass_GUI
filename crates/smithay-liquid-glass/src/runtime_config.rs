@@ -533,9 +533,13 @@ fn tmpfs_fallback_cache_dir() -> PathBuf {
 }
 
 /// 通过 `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` 打开目录句柄，并在同一 FD 上原子执行
-/// `fstat`（校验真实目录与当前 EUID 归属）与可选 `fchmod(fd, 0o700)`，彻底消除路径 TOCTOU 替换竞争。
+/// `fstat`（校验真实目录与当前 EUID 归属）与可选 `fchmod(fd, 0o700)`，返回固定目录 `OwnedFd` 供调用方
+/// 直接使用 `openat` / `fstatat` / `renameat` / `unlinkat`，彻底消除后续路径二次解析 TOCTOU 竞争。
 #[cfg(unix)]
-pub(crate) fn verify_and_tighten_private_dir(dir: &Path, tighten_0700: bool) -> std::io::Result<()> {
+pub(crate) fn verify_and_tighten_private_dir(
+    dir: &Path,
+    tighten_0700: bool,
+) -> std::io::Result<std::os::unix::io::OwnedFd> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
@@ -579,7 +583,48 @@ pub(crate) fn verify_and_tighten_private_dir(dir: &Path, tighten_0700: bool) -> 
     if tighten_0700 && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    Ok(fd)
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_and_open_private_dir(
+    dir: &Path,
+    tighten_0700: bool,
+) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    use std::os::unix::fs::MetadataExt;
+
+    if dir == Path::new("/tmp") || dir == Path::new("/var/tmp") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to create or use shared /tmp or /var/tmp directly",
+        ));
+    }
+    // 在 create_dir_all 之前先自底向上校验已存在的目标与父级目录：拒绝符号链接或非本 UID 的共享 /tmp 子目录
+    let my_uid = unsafe { libc::geteuid() };
+    let in_shared_tmp = dir.starts_with("/tmp") || dir.starts_with("/var/tmp");
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p == Path::new("/") || p == Path::new("/tmp") || p == Path::new("/var/tmp") {
+            break;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink or non-directory ancestor '{}'", p.display()),
+                ));
+            }
+            if in_shared_tmp && meta.uid() != my_uid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("ancestor '{}' in shared tmp owned by uid {}", p.display(), meta.uid()),
+                ));
+            }
+        }
+        cur = p.parent();
+    }
+    std::fs::create_dir_all(dir)?;
+    verify_and_tighten_private_dir(dir, tighten_0700)
 }
 
 #[cfg(not(unix))]
@@ -587,47 +632,62 @@ pub(crate) fn verify_and_tighten_private_dir(_dir: &Path, _tighten_0700: bool) -
     Ok(())
 }
 
-/// 校验目录在 Unix 下非符号链接且归属当前 UID，并收紧共享 `/tmp` 子目录权限为 `0o700`（全程 FD 绑定防 TOCTOU）。
-fn verify_private_cache_dir(dir: &Path) -> bool {
-    let tighten = dir.starts_with("/tmp") || dir.starts_with("/var/tmp");
-    verify_and_tighten_private_dir(dir, tighten).is_ok()
-}
-
 /// 探测目录是否可创建且可写入（Live ISO 只读根文件系统上安全返回 `false` 而绝不 panic）；
-/// 同时防御多用户 `/tmp` 符号链接覆盖与非本 UID 预创建目录投毒。
+/// Unix 下全程在已校验并 `fchmod(0o700)` 的目录 `OwnedFd` 上执行 `openat` + `unlinkat`，彻底消除路径 TOCTOU 竞争。
 pub fn is_dir_writable_or_creatable(dir: &Path) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    #[cfg(unix)]
-    {
-        if let Ok(meta) = std::fs::symlink_metadata(dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return false;
-            }
-        }
-    }
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    if !verify_private_cache_dir(dir) {
-        return false;
-    }
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let probe = dir.join(format!(".lg_probe_{}_{seq}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+    let probe_name = format!(".lg_probe_{}_{seq}", std::process::id());
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    match opts.open(&probe) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
+        use std::ffi::CString;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let tighten = dir.starts_with("/tmp") || dir.starts_with("/var/tmp");
+        let Ok(dir_fd) = ensure_and_open_private_dir(dir, tighten) else {
+            return false;
+        };
+        let Ok(c_probe) = CString::new(probe_name) else {
+            return false;
+        };
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_probe.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return false;
         }
-        Err(_) => false,
+        let _probe_file = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        unsafe {
+            let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_probe.as_ptr(), 0);
+        }
+        true
+    }
+
+    #[cfg(not(unix))]
+    {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        let probe = dir.join(probe_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 

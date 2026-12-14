@@ -46,6 +46,12 @@ const MAX_PENDING_CALLBACKS: usize = 64;
 const MAX_CLIENT_FRAME_CALLBACKS: usize = 32;
 const MAX_GLOBAL_FRAME_CALLBACKS: usize = 128;
 const MAX_DMABUF_PLANES: usize = 4;
+const MAX_CLIENT_DMABUF_PARAMS: usize = 32;
+const MAX_GLOBAL_DMABUF_PARAMS: usize = 128;
+const MAX_CLIENT_DMABUF_BUFFERS: usize = 32;
+const MAX_GLOBAL_DMABUF_BUFFERS: usize = 128;
+const MAX_CLIENT_DMABUF_FDS: usize = 64;
+const MAX_GLOBAL_DMABUF_FDS: usize = 256;
 
 #[inline]
 fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -251,15 +257,21 @@ fn fd_has_seal_shrink(fd: &OwnedFd) -> bool {
     seals >= 0 && (seals & libc::F_SEAL_SHRINK) != 0
 }
 
-/// 每个 Wayland 客户端独立的上下文数据（承载按 `ClientId` 隔离的 SHM 配额，防止单客户端耗尽全局资源误杀其他客户端）
+/// 每个 Wayland 客户端独立的上下文数据（承载按 `ClientId` 隔离的 SHM 与 DMA-BUF 配额，防止单客户端耗尽全局资源或 RLIMIT_NOFILE）
 struct HarnessClientData {
     shm_quota: Arc<ShmQuota>,
+    dmabuf_quota: Arc<DmaBufQuota>,
 }
 
 impl HarnessClientData {
     fn new() -> Self {
         Self {
             shm_quota: Arc::new(ShmQuota::new(MAX_CLIENT_SHM_POOLS, MAX_CLIENT_SHM_BYTES)),
+            dmabuf_quota: Arc::new(DmaBufQuota::new(
+                MAX_CLIENT_DMABUF_PARAMS,
+                MAX_CLIENT_DMABUF_BUFFERS,
+                MAX_CLIENT_DMABUF_FDS,
+            )),
         }
     }
 }
@@ -267,6 +279,105 @@ impl HarnessClientData {
 impl ClientData for HarnessClientData {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+/// 双层 DMA-BUF 资源配额（单客户端 + 全局总上限），严格限制活跃 `zwp_linux_buffer_params_v1`、
+/// 活跃 DMA-BUF `wl_buffer` 与合成器持有的 `OwnedFd` 总数，防止 `EMFILE`（FD 耗尽型 DoS）。
+struct DmaBufQuota {
+    max_params: usize,
+    max_buffers: usize,
+    max_fds: usize,
+    active_params: AtomicUsize,
+    active_buffers: AtomicUsize,
+    active_fds: AtomicUsize,
+}
+
+impl Default for DmaBufQuota {
+    fn default() -> Self {
+        Self::new(
+            MAX_GLOBAL_DMABUF_PARAMS,
+            MAX_GLOBAL_DMABUF_BUFFERS,
+            MAX_GLOBAL_DMABUF_FDS,
+        )
+    }
+}
+
+impl DmaBufQuota {
+    fn new(max_params: usize, max_buffers: usize, max_fds: usize) -> Self {
+        Self {
+            max_params,
+            max_buffers,
+            max_fds,
+            active_params: AtomicUsize::new(0),
+            active_buffers: AtomicUsize::new(0),
+            active_fds: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_inc(counter: &AtomicUsize, limit: usize, delta: usize) -> bool {
+        if delta == 0 {
+            return true;
+        }
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(delta) else {
+                return false;
+            };
+            if next > limit {
+                return false;
+            }
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    fn try_acquire_param(&self) -> bool {
+        Self::try_inc(&self.active_params, self.max_params, 1)
+    }
+
+    fn release_param(&self) {
+        self.active_params.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn try_acquire_buffer(&self) -> bool {
+        Self::try_inc(&self.active_buffers, self.max_buffers, 1)
+    }
+
+    fn release_buffer(&self) {
+        self.active_buffers.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn try_acquire_fd(&self) -> bool {
+        Self::try_inc(&self.active_fds, self.max_fds, 1)
+    }
+
+    fn release_fds(&self, count: usize) {
+        if count > 0 {
+            self.active_fds.fetch_sub(count, Ordering::AcqRel);
+        }
+    }
+}
+
+/// 绑定在 `WaylandBufferData::DmaBuf` 上的 RAII 配额租约：销毁 `wl_buffer` 或客户端断连时自动归还缓冲槽与 FD 计数
+pub struct DmaBufBufferLease {
+    global_quota: Option<Arc<DmaBufQuota>>,
+    client_quota: Option<Arc<DmaBufQuota>>,
+    fd_count: usize,
+}
+
+impl Drop for DmaBufBufferLease {
+    fn drop(&mut self) {
+        if let Some(gq) = self.global_quota.take() {
+            gq.release_buffer();
+            gq.release_fds(self.fd_count);
+        }
+        if let Some(cq) = self.client_quota.take() {
+            cq.release_buffer();
+            cq.release_fds(self.fd_count);
+        }
+    }
 }
 
 /// 可参数化的 `wl_shm_pool` 数量与映射字节配额（同时用于全局总上限与单客户端隔离上限，随 `ShmPoolData::drop` RAII 自动回收）
@@ -725,15 +836,143 @@ impl Drop for DeferredWlBufferRelease {
 /// 统一的 Wayland `wl_buffer` 后端：同时支持零拷贝 `zwp_linux_dmabuf_v1` 与池化 `wl_shm` 回退
 pub enum WaylandBufferData {
     Shm(ShmBufferData),
-    DmaBuf(Arc<DmaBufBufferData>),
+    DmaBuf {
+        data: Arc<DmaBufBufferData>,
+        _lease: DmaBufBufferLease,
+    },
     Invalid,
 }
 
-/// `zwp_linux_buffer_params_v1` 临时参数收集状态
-#[derive(Default)]
+/// `zwp_linux_buffer_params_v1` 临时参数收集状态（自带双层配额 RAII 回收，防 FD 耗尽 DoS）
 pub struct DmaBufParamsState {
     planes: Mutex<Vec<DmaBufPlane>>,
     used: AtomicBool,
+    global_quota: Option<Arc<DmaBufQuota>>,
+    client_quota: Option<Arc<DmaBufQuota>>,
+    param_reserved: AtomicBool,
+    held_fds: AtomicUsize,
+}
+
+impl Default for DmaBufParamsState {
+    fn default() -> Self {
+        Self {
+            planes: Mutex::new(Vec::new()),
+            used: AtomicBool::new(false),
+            global_quota: None,
+            client_quota: None,
+            param_reserved: AtomicBool::new(false),
+            held_fds: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl DmaBufParamsState {
+    fn new_with_quota(global_quota: Arc<DmaBufQuota>, client_quota: Option<Arc<DmaBufQuota>>) -> Self {
+        Self {
+            planes: Mutex::new(Vec::new()),
+            used: AtomicBool::new(false),
+            global_quota: Some(global_quota),
+            client_quota,
+            param_reserved: AtomicBool::new(true),
+            held_fds: AtomicUsize::new(0),
+        }
+    }
+
+    fn invalid() -> Self {
+        Self {
+            planes: Mutex::new(Vec::new()),
+            used: AtomicBool::new(true),
+            global_quota: None,
+            client_quota: None,
+            param_reserved: AtomicBool::new(false),
+            held_fds: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_reserve_fd(&self) -> bool {
+        if let Some(ref cq) = self.client_quota {
+            if !cq.try_acquire_fd() {
+                return false;
+            }
+        }
+        if let Some(ref gq) = self.global_quota {
+            if !gq.try_acquire_fd() {
+                if let Some(ref cq) = self.client_quota {
+                    cq.release_fds(1);
+                }
+                return false;
+            }
+        }
+        self.held_fds.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// 丢弃尚未转移至 `wl_buffer` 的平面 FD 并立即归还 FD 配额（幂等）
+    fn discard_unconsumed_planes(&self) {
+        lock_or_recover(&self.planes).clear();
+        let fds = self.held_fds.swap(0, Ordering::AcqRel);
+        if fds > 0 {
+            if let Some(ref gq) = self.global_quota {
+                gq.release_fds(fds);
+            }
+            if let Some(ref cq) = self.client_quota {
+                cq.release_fds(fds);
+            }
+        }
+    }
+
+    /// 将当前 params 持有的 FD 配额连同新申请的 buffer 槽位原子转移到 `DmaBufBufferLease`
+    fn try_transfer_to_buffer_lease(&self, plane_count: usize) -> Option<DmaBufBufferLease> {
+        if let Some(ref cq) = self.client_quota {
+            if !cq.try_acquire_buffer() {
+                return None;
+            }
+        }
+        if let Some(ref gq) = self.global_quota {
+            if !gq.try_acquire_buffer() {
+                if let Some(ref cq) = self.client_quota {
+                    cq.release_buffer();
+                }
+                return None;
+            }
+        }
+        let held = self.held_fds.swap(0, Ordering::AcqRel);
+        // 若校验逻辑丢弃或校验失败前有差额，归还多余 FD 计数，精确转移 plane_count
+        if held > plane_count {
+            let excess = held - plane_count;
+            if let Some(ref gq) = self.global_quota {
+                gq.release_fds(excess);
+            }
+            if let Some(ref cq) = self.client_quota {
+                cq.release_fds(excess);
+            }
+        }
+        let transferred_fds = held.min(plane_count);
+        Some(DmaBufBufferLease {
+            global_quota: self.global_quota.clone(),
+            client_quota: self.client_quota.clone(),
+            fd_count: transferred_fds,
+        })
+    }
+
+    /// 幂等归还所有未释放的 params 槽位与 FD 计数（同时在 `Destroy` / `destroyed` / `Drop` 调用）
+    fn release_all(&self) {
+        self.discard_unconsumed_planes();
+        if self.param_reserved.swap(false, Ordering::AcqRel) {
+            if let Some(ref gq) = self.global_quota {
+                gq.release_param();
+            }
+            if let Some(ref cq) = self.client_quota {
+                cq.release_param();
+            }
+        }
+    }
+}
+
+impl Drop for DmaBufParamsState {
+    fn drop(&mut self) {
+        self.release_all();
+    }
 }
 
 /// `wl_surface` 角色常量（互斥，防止同一表面同时扮演 Glass Overlay 与 Inner Content）
@@ -754,7 +993,6 @@ struct CommittedInnerState {
     dmabuf: Option<Arc<DmaBufBufferData>>,
     dmabuf_release: Option<Arc<DeferredWlBufferRelease>>,
     damage: Vec<PhysicalRect>,
-    last_shm_buffer: Option<wl_buffer::WlBuffer>,
 }
 
 impl CommittedInnerState {
@@ -768,11 +1006,6 @@ impl CommittedInnerState {
         self.dmabuf = None;
         self.dmabuf_release = None;
         self.damage.clear();
-        if let Some(prev) = self.last_shm_buffer.take() {
-            if prev.is_alive() {
-                prev.release();
-            }
-        }
     }
 }
 
@@ -914,16 +1147,17 @@ pub struct CompositorState {
     pub latest_frame: Option<CommittedFrame>,
     pub active_surface: Option<wl_surface::WlSurface>,
     pub active_inner_surface: Option<wl_surface::WlSurface>,
+    pub active_underlay_surface: Option<wl_surface::WlSurface>,
+    pub underlay_owner_client: Option<ClientId>,
     pub pointers: Vec<(wl_pointer::WlPointer, bool)>,
     pub keyboards: Vec<(wl_keyboard::WlKeyboard, bool)>,
     pub pointer_pos: [f32; 2],
     pub pointer_active: bool,
     pending_frame_callbacks: Vec<wl_callback::WlCallback>,
-    last_committed_shm_buffer: Option<wl_buffer::WlBuffer>,
-    last_underlay_shm_buffer: Option<wl_buffer::WlBuffer>,
     inner_seq_counter: u64,
     pixel_pool: PixelBufferPool,
     shm_quota: Arc<ShmQuota>,
+    dmabuf_quota: Arc<DmaBufQuota>,
     serial_counter: u32,
 }
 
@@ -955,16 +1189,17 @@ impl CompositorState {
             latest_frame: None,
             active_surface: None,
             active_inner_surface: None,
+            active_underlay_surface: None,
+            underlay_owner_client: None,
             pointers: Vec::new(),
             keyboards: Vec::new(),
             pointer_pos: [width as f32 * 0.5, height as f32 * 0.3],
             pointer_active: false,
             pending_frame_callbacks: Vec::new(),
-            last_committed_shm_buffer: None,
-            last_underlay_shm_buffer: None,
             inner_seq_counter: 0,
             pixel_pool: PixelBufferPool::new(6),
             shm_quota: Arc::new(ShmQuota::default()),
+            dmabuf_quota: Arc::new(DmaBufQuota::default()),
             serial_counter: 1,
         }
     }
@@ -972,6 +1207,30 @@ impl CompositorState {
     fn next_inner_seq(&mut self) -> u64 {
         self.inner_seq_counter += 1;
         self.inner_seq_counter
+    }
+
+    /// 清空已绑定的背景层（Underlay）状态，并同步镜像至最新帧
+    fn clear_underlay_surface_state(&mut self) {
+        self.underlay_seq += 1;
+        self.underlay_width = 0;
+        self.underlay_height = 0;
+        if let Some(old) = self.underlay_bgra.take() {
+            self.pixel_pool.recycle_arc(old);
+        }
+        self.underlay_dmabuf = None;
+        self.underlay_dmabuf_release = None;
+        self.underlay_damage.clear();
+        if let Some(existing) = self.latest_frame.as_mut() {
+            existing.underlay_seq = self.underlay_seq;
+            existing.underlay_width = 0;
+            existing.underlay_height = 0;
+            if let Some(old) = existing.underlay_bgra.take() {
+                self.pixel_pool.recycle_arc(old);
+            }
+            existing.underlay_dmabuf = None;
+            existing.underlay_dmabuf_release = None;
+            existing.underlay_damage.clear();
+        }
     }
 
     /// 清空已绑定的玻璃夹层表面状态，并同步镜像至最新帧（用于 `set_inner_surface(None)`、切换新表面或销毁活动夹层）
@@ -1070,7 +1329,7 @@ impl CompositorState {
     }
 
     /// `wl_surface` 显式 `destroy` 或客户端断连 `destroyed` 时的幂等清理：
-    /// 释放私有夹层 SHM/像素缓冲、解除父子绑定，并清理失效的 `active_inner_surface` / `active_surface` 残留。
+    /// 释放私有夹层 SHM/像素缓冲、解除父子绑定，并清理失效的 `active_inner_surface` / `active_underlay_surface` / `active_surface` 残留。
     fn cleanup_destroyed_surface(&mut self, surface: &wl_surface::WlSurface, data: &SurfaceUserData) {
         let surf_id = surface.id();
         if let Some(child) = lock_or_recover(&data.bound_inner).take() {
@@ -1093,11 +1352,28 @@ impl CompositorState {
             self.clear_inner_surface_state();
         }
         if self
+            .active_underlay_surface
+            .as_ref()
+            .is_some_and(|s| s.id() == surf_id)
+        {
+            self.active_underlay_surface = None;
+            if self.active_surface.is_none() {
+                self.underlay_owner_client = None;
+            }
+            self.clear_underlay_surface_state();
+        }
+        if self
             .active_surface
             .as_ref()
             .is_some_and(|s| s.id() == surf_id)
         {
             self.active_surface = None;
+            for (_, entered) in &mut self.pointers {
+                *entered = false;
+            }
+            for (_, entered) in &mut self.keyboards {
+                *entered = false;
+            }
             if self.active_inner_surface.is_some()
                 || self.inner_bgra.is_some()
                 || self.inner_dmabuf.is_some()
@@ -1105,6 +1381,56 @@ impl CompositorState {
                 self.active_inner_surface = None;
                 self.clear_inner_surface_state();
             }
+            self.underlay_owner_client = None;
+            if self.active_underlay_surface.is_some()
+                || self.underlay_bgra.is_some()
+                || self.underlay_dmabuf.is_some()
+            {
+                self.active_underlay_surface = None;
+                self.clear_underlay_surface_state();
+            }
+        }
+    }
+
+    /// 校验背景层（`SURFACE_ROLE_UNDERLAY`）提交归属：
+    /// 仅允许当前活动玻璃窗口所属客户端（或无活动主表面时的首个归属客户端）更新或卸载全局 Underlay，
+    /// 防止多客户端场景下后台/低信任客户端覆盖或清空前景窗口底图。
+    fn authorize_underlay_surface(
+        &mut self,
+        client: &Client,
+        surface: &wl_surface::WlSurface,
+    ) -> bool {
+        let caller_id = client.id();
+        if let Some(active) = self.active_surface.as_ref() {
+            if active.is_alive() {
+                if active.client().as_ref().map(|c| c.id()) == Some(caller_id.clone()) {
+                    self.underlay_owner_client = Some(caller_id);
+                    self.active_underlay_surface = Some(surface.clone());
+                    return true;
+                }
+                return false;
+            }
+            self.active_surface = None;
+        }
+        if self
+            .active_underlay_surface
+            .as_ref()
+            .is_some_and(|s| !s.is_alive())
+        {
+            self.active_underlay_surface = None;
+            self.underlay_owner_client = None;
+        }
+        match self.underlay_owner_client.as_ref() {
+            None => {
+                self.underlay_owner_client = Some(caller_id);
+                self.active_underlay_surface = Some(surface.clone());
+                true
+            }
+            Some(owner) if *owner == caller_id => {
+                self.active_underlay_surface = Some(surface.clone());
+                true
+            }
+            Some(_) => false,
         }
     }
 
@@ -1181,18 +1507,66 @@ impl CompositorState {
         }
     }
 
-    fn set_active_surface(&mut self, surface: &wl_surface::WlSurface) {
+    /// 由合成器焦点策略显式激活目标玻璃表面：
+    /// 切换前向旧焦点发送 `wl_pointer.leave` / `wl_keyboard.leave`，同步切换 Underlay 归属权与夹层绑定。
+    pub fn activate_surface(&mut self, surface: &wl_surface::WlSurface) {
+        if !surface.is_alive() {
+            return;
+        }
         let changed = self.active_surface.as_ref() != Some(surface);
-        if changed {
-            self.active_surface = Some(surface.clone());
+        if !changed {
+            return;
+        }
+        self.pointers.retain(|(p, _)| p.is_alive());
+        self.keyboards.retain(|(k, _)| k.is_alive());
+        let serial = self.next_serial();
+        if let Some(prev) = self.active_surface.take() {
+            let prev_alive = prev.is_alive();
+            let prev_client = prev.client();
+            for (ptr, entered) in &mut self.pointers {
+                if *entered && prev_alive && ptr.client() == prev_client {
+                    ptr.leave(serial, &prev);
+                    if ptr.version() >= 5 {
+                        ptr.frame();
+                    }
+                }
+                *entered = false;
+            }
+            for (kb, entered) in &mut self.keyboards {
+                if *entered && prev_alive && kb.client() == prev_client {
+                    kb.leave(serial, &prev);
+                }
+                *entered = false;
+            }
+        } else {
             for (_, entered) in &mut self.pointers {
                 *entered = false;
             }
             for (_, entered) in &mut self.keyboards {
                 *entered = false;
             }
-            self.sync_active_inner_from_host(surface, false);
         }
+        self.active_surface = Some(surface.clone());
+        let new_owner = surface.client().map(|c| c.id());
+        if self.underlay_owner_client.is_some() && self.underlay_owner_client != new_owner {
+            self.active_underlay_surface = None;
+            self.clear_underlay_surface_state();
+        }
+        self.underlay_owner_client = new_owner;
+        self.sync_active_inner_from_host(surface, false);
+    }
+
+    /// 仅当尚无存活的焦点玻璃表面时，将首个提交的表面自动设为初始焦点；
+    /// 已存在存活焦点时，非焦点玻璃表面的 `commit` 不得抢占输入焦点或覆盖前景帧。
+    fn ensure_initial_active_surface(&mut self, surface: &wl_surface::WlSurface) -> bool {
+        if let Some(existing) = self.active_surface.as_ref() {
+            if existing.is_alive() {
+                return existing == surface;
+            }
+            self.active_surface = None;
+        }
+        self.activate_surface(surface);
+        self.active_surface.as_ref() == Some(surface)
     }
 
     pub fn send_pointer_motion(&mut self, x: f64, y: f64) {
@@ -1393,62 +1767,70 @@ fn validate_dmabuf_params(
             "zwp_linux_buffer_params_v1 was already used",
         ));
     }
+    let fail = |err: zwp_linux_buffer_params_v1::Error, msg: &'static str| {
+        data.discard_unconsumed_planes();
+        Err((err, msg))
+    };
     if flags != 0 {
-        return Err((
+        return fail(
             zwp_linux_buffer_params_v1::Error::InvalidFormat,
             "unsupported DMA-BUF flags (Y_INVERT/INTERLACED/BOTTOM_FIRST not supported)",
-        ));
+        );
     }
     if width <= 0
         || height <= 0
         || (width as usize) > MAX_BUFFER_DIM
         || (height as usize) > MAX_BUFFER_DIM
     {
-        return Err((
+        return fail(
             zwp_linux_buffer_params_v1::Error::InvalidDimensions,
             "invalid DMA-BUF dimensions",
-        ));
+        );
     }
     if drm_fourcc_to_vk_format(format).is_none() {
-        return Err((
+        return fail(
             zwp_linux_buffer_params_v1::Error::InvalidFormat,
             "unsupported DMA-BUF DRM FourCC format",
-        ));
+        );
     }
     let mut planes = std::mem::take(&mut *lock_or_recover(&data.planes));
     if planes.is_empty() {
-        return Err((
+        return fail(
             zwp_linux_buffer_params_v1::Error::Incomplete,
             "no DMA-BUF planes added",
-        ));
+        );
     }
     planes.sort_by_key(|p| p.plane_idx);
     let primary_modifier = planes[0].modifier;
     for (expected_idx, plane) in planes.iter().enumerate() {
         if plane.plane_idx as usize != expected_idx {
-            return Err((
+            drop(planes);
+            return fail(
                 zwp_linux_buffer_params_v1::Error::Incomplete,
                 "DMA-BUF plane indices must be contiguous starting from 0",
-            ));
+            );
         }
         if plane.modifier != primary_modifier {
-            return Err((
+            drop(planes);
+            return fail(
                 zwp_linux_buffer_params_v1::Error::InvalidFormat,
                 "DMA-BUF planes must share an identical DRM format modifier",
-            ));
+            );
         }
     }
-    let min_stride = (width as u32)
-        .checked_mul(4)
-        .ok_or((
+    let Some(min_stride) = (width as u32).checked_mul(4) else {
+        drop(planes);
+        return fail(
             zwp_linux_buffer_params_v1::Error::InvalidDimensions,
             "DMA-BUF row stride overflow",
-        ))?;
+        );
+    };
     if planes[0].stride < min_stride {
-        return Err((
+        drop(planes);
+        return fail(
             zwp_linux_buffer_params_v1::Error::OutOfBounds,
             "DMA-BUF plane 0 stride smaller than width * 4",
-        ));
+        );
     }
     // 校验 plane 0 末行字节偏移不会发生 64 位整数溢出且不超过单池合理上限
     let span_ok = (height as u64)
@@ -1458,10 +1840,11 @@ fn validate_dmabuf_params(
         .and_then(|v| v.checked_add(min_stride as u64))
         .is_some_and(|end| end <= (MAX_SHM_POOL_SIZE as u64) * 2);
     if !span_ok {
-        return Err((
+        drop(planes);
+        return fail(
             zwp_linux_buffer_params_v1::Error::OutOfBounds,
             "DMA-BUF plane 0 offset + stride * height overflows bounds",
-        ));
+        );
     }
     Ok(DmaBufBufferData {
         width: width as u32,
@@ -1692,8 +2075,13 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                             }
                                             committed.damage = buf_damage;
                                             updated = true;
+                                            // SHM 像素已完整拷贝至 CPU Vec<u8>，立即归还 wl_buffer 给客户端复用
+                                            if buf.is_alive() {
+                                                buf.release();
+                                            }
                                         }
                                         Err(ShmCopyError::TruncatedSigbus) => {
+                                            // 拷贝失败时保留上一有效帧，不破坏已提交状态
                                             buf_data.pool.post_shm_error(
                                                 wl_shm::Error::InvalidFd,
                                                 "wl_shm backing file truncated during read (SIGBUS guarded)",
@@ -1707,16 +2095,11 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                         }
                                         Err(ShmCopyError::OutOfMemory) => {
                                             eprintln!(
-                                                "[WaylandCompositor] warning: host OOM copying inner wl_shm ({}x{}); dropping frame gracefully",
+                                                "[WaylandCompositor] warning: host OOM copying inner wl_shm ({}x{}); preserving previous frame",
                                                 buf_data.width, buf_data.height
                                             );
-                                        }
-                                    }
-                                    {
-                                        let mut committed = lock_or_recover(&data.committed_inner);
-                                        if let Some(prev) = committed.last_shm_buffer.replace(buf) {
-                                            if prev.is_alive() {
-                                                prev.release();
+                                            if buf.is_alive() {
+                                                buf.release();
                                             }
                                         }
                                     }
@@ -1727,7 +2110,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                     buf.release();
                                 }
                             }
-                            Some(WaylandBufferData::DmaBuf(dmabuf)) => {
+                            Some(WaylandBufferData::DmaBuf { data: dmabuf, .. }) => {
                                 if has_owner {
                                     let dmabuf = Arc::clone(dmabuf);
                                     let rel = Arc::new(DeferredWlBufferRelease::new(buf));
@@ -1737,14 +2120,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                         committed.seq = seq;
                                         committed.width = dmabuf.width;
                                         committed.height = dmabuf.height;
-                                        // 切换至 DMA-BUF 时同步回收旧 SHM 像素并释放上一份 SHM wl_buffer（避免槽位泄露与回退渲染陈旧像素）
+                                        // 切换至 DMA-BUF 时同步回收旧 SHM 像素，避免回退路径渲染陈旧像素
                                         if let Some(old) = committed.bgra.take() {
                                             state.pixel_pool.recycle_arc(old);
-                                        }
-                                        if let Some(prev) = committed.last_shm_buffer.take() {
-                                            if prev.is_alive() {
-                                                prev.release();
-                                            }
                                         }
                                         committed.dmabuf = Some(dmabuf);
                                         committed.dmabuf_release = Some(rel);
@@ -1771,7 +2149,16 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                 }
 
                 if role == SURFACE_ROLE_UNDERLAY {
-                    // 未绑定 z_glass_surface_v1 的 wl_surface 自动作为「底层可折射内容层（Underlay）」
+                    // 未绑定 z_glass_surface_v1 的 wl_surface 作为「底层可折射内容层（Underlay）」；
+                    // 仅允许当前活动主表面所属客户端（或首个合法归属客户端）更新，杜绝多客户端背景劫持
+                    if !state.authorize_underlay_surface(client, resource) {
+                        if let PendingBuffer::Attach(buf) = next_buf {
+                            if buf.is_alive() {
+                                buf.release();
+                            }
+                        }
+                        return;
+                    }
                     match next_buf {
                         PendingBuffer::Attach(buf) => match buf.data::<WaylandBufferData>() {
                             Some(WaylandBufferData::Shm(buf_data)) => {
@@ -1816,6 +2203,10 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                             }
                                             existing.underlay_damage = buf_damage;
                                         }
+                                        // SHM 像素已完整拷贝至 CPU 侧，立即释放该 wl_buffer 供客户端复用
+                                        if buf.is_alive() {
+                                            buf.release();
+                                        }
                                     }
                                     Err(ShmCopyError::TruncatedSigbus) => {
                                         buf_data.pool.post_shm_error(
@@ -1831,21 +2222,18 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                     }
                                     Err(ShmCopyError::OutOfMemory) => {
                                         eprintln!(
-                                            "[WaylandCompositor] warning: host OOM copying underlay wl_shm ({}x{}); dropping frame gracefully",
+                                            "[WaylandCompositor] warning: host OOM copying underlay wl_shm ({}x{}); preserving previous frame",
                                             buf_data.width, buf_data.height
                                         );
-                                    }
-                                }
-                                // SHM 像素已在 CPU 侧完整拷贝，可安全释放上一份 SHM 缓冲区
-                                if let Some(prev) = state.last_underlay_shm_buffer.replace(buf) {
-                                    if prev.is_alive() {
-                                        prev.release();
+                                        if buf.is_alive() {
+                                            buf.release();
+                                        }
                                     }
                                 }
                             }
-                            Some(WaylandBufferData::DmaBuf(dmabuf)) => {
+                            Some(WaylandBufferData::DmaBuf { data: dmabuf, .. }) => {
                                 // 零拷贝 DMA-BUF 不在 commit 时立即 release，交由 RAII 令牌在 GPU Fence 完成后释放；
-                                // 但必须同步回收旧 SHM 像素并释放上一份 SHM wl_buffer（避免槽位泄露与回退渲染陈旧像素）
+                                // 同时回收旧 SHM 像素，避免回退路径渲染陈旧像素
                                 let dmabuf = Arc::clone(dmabuf);
                                 let rel = Arc::new(DeferredWlBufferRelease::new(buf));
                                 state.underlay_seq += 1;
@@ -1853,11 +2241,6 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                 state.underlay_height = dmabuf.height;
                                 if let Some(old) = state.underlay_bgra.take() {
                                     state.pixel_pool.recycle_arc(old);
-                                }
-                                if let Some(prev) = state.last_underlay_shm_buffer.take() {
-                                    if prev.is_alive() {
-                                        prev.release();
-                                    }
                                 }
                                 state.underlay_dmabuf = Some(Arc::clone(&dmabuf));
                                 state.underlay_dmabuf_release = Some(Arc::clone(&rel));
@@ -1878,31 +2261,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                         },
                         PendingBuffer::Detach => {
                             // 显式 wl_surface.attach(None, 0, 0)：卸载/清空 Underlay 表面
-                            state.underlay_seq += 1;
-                            state.underlay_width = 0;
-                            state.underlay_height = 0;
-                            if let Some(old) = state.underlay_bgra.take() {
-                                state.pixel_pool.recycle_arc(old);
-                            }
-                            state.underlay_dmabuf = None;
-                            state.underlay_dmabuf_release = None;
-                            state.underlay_damage.clear();
-                            if let Some(prev) = state.last_underlay_shm_buffer.take() {
-                                if prev.is_alive() {
-                                    prev.release();
-                                }
-                            }
-                            if let Some(existing) = state.latest_frame.as_mut() {
-                                existing.underlay_seq = state.underlay_seq;
-                                existing.underlay_width = 0;
-                                existing.underlay_height = 0;
-                                if let Some(old) = existing.underlay_bgra.take() {
-                                    state.pixel_pool.recycle_arc(old);
-                                }
-                                existing.underlay_dmabuf = None;
-                                existing.underlay_dmabuf_release = None;
-                                existing.underlay_damage.clear();
-                            }
+                            state.clear_underlay_surface_state();
                         }
                         PendingBuffer::Unchanged => {}
                     }
@@ -1912,6 +2271,16 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                 // 零帧差原子提交：将 z_glass_shell_v1 的 pending 面板、全屏色波与 wl_buffer 像素在同一 commit 切换
                 // 保持在表面自身逻辑缓冲坐标系（1.0），由 Vulkan 侧以 uScreenSize = frame.(width, height) 精确映射至原生物理视口
                 data.glass.commit();
+
+                // 仅当尚无焦点窗口时才自动激活首个提交表面；已有活动焦点时后台玻璃表面不得抢占焦点或覆盖主帧
+                if !state.ensure_initial_active_surface(resource) {
+                    if let PendingBuffer::Attach(buf) = next_buf {
+                        if buf.is_alive() {
+                            buf.release();
+                        }
+                    }
+                    return;
+                }
 
                 let mut glass_instances = Vec::new();
                 let _gen = data.glass.collect_instances(
@@ -1926,7 +2295,6 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                     .map(expanded_glass_damage)
                     .collect();
 
-                state.set_active_surface(resource);
                 let committed_buf_scale = committed_scale.max(1) as u32;
 
                 match next_buf {
@@ -1994,6 +2362,10 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                             state.pixel_pool.recycle_arc(i);
                                         }
                                     }
+                                    // SHM 像素已完整拷贝至 CPU Vec<u8>，立即归还 wl_buffer 给客户端复用
+                                    if buf.is_alive() {
+                                        buf.release();
+                                    }
                                 }
                                 Err(ShmCopyError::TruncatedSigbus) => {
                                     buf_data.pool.post_shm_error(
@@ -2009,27 +2381,20 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                 }
                                 Err(ShmCopyError::OutOfMemory) => {
                                     eprintln!(
-                                        "[WaylandCompositor] warning: host OOM copying overlay wl_shm ({}x{}); dropping frame gracefully",
+                                        "[WaylandCompositor] warning: host OOM copying overlay wl_shm ({}x{}); preserving previous frame",
                                         buf_data.width, buf_data.height
                                     );
-                                }
-                            }
-                            if let Some(prev) = state.last_committed_shm_buffer.replace(buf) {
-                                if prev.is_alive() {
-                                    prev.release();
+                                    if buf.is_alive() {
+                                        buf.release();
+                                    }
                                 }
                             }
                         }
-                        Some(WaylandBufferData::DmaBuf(dmabuf)) => {
+                        Some(WaylandBufferData::DmaBuf { data: dmabuf, .. }) => {
                             let dmabuf = Arc::clone(dmabuf);
                             let rel = Arc::new(DeferredWlBufferRelease::new(buf));
                             state.commit_seq += 1;
                             state.overlay_buffer_seq += 1;
-                            if let Some(prev) = state.last_committed_shm_buffer.take() {
-                                if prev.is_alive() {
-                                    prev.release();
-                                }
-                            }
                             if let Some(prev_frame) = state.latest_frame.replace(CommittedFrame {
                                 commit_seq: state.commit_seq,
                                 overlay_buffer_seq: state.overlay_buffer_seq,
@@ -2080,11 +2445,6 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                             }
                             if let Some(i) = prev_frame.inner_bgra {
                                 state.pixel_pool.recycle_arc(i);
-                            }
-                        }
-                        if let Some(prev) = state.last_committed_shm_buffer.take() {
-                            if prev.is_alive() {
-                                prev.release();
                             }
                         }
                     }
@@ -2340,16 +2700,55 @@ impl GlobalDispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorSta
 
 impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorState {
     fn request(
-        _state: &mut Self,
-        _client: &Client,
+        state: &mut Self,
+        client: &Client,
         _resource: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
         request: zwp_linux_dmabuf_v1::Request,
         _data: &(),
-        _dhandle: &DisplayHandle,
+        dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         if let zwp_linux_dmabuf_v1::Request::CreateParams { params_id } = request {
-            data_init.init(params_id, DmaBufParamsState::default());
+            let client_quota = client
+                .get_data::<HarnessClientData>()
+                .map(|d| Arc::clone(&d.dmabuf_quota));
+            if let Some(ref cq) = client_quota {
+                if !cq.try_acquire_param() {
+                    data_init.init(params_id, DmaBufParamsState::invalid());
+                    client.kill(
+                        dhandle,
+                        wayland_server::backend::protocol::ProtocolError {
+                            code: 2u32, // WL_DISPLAY_ERROR_NO_MEMORY
+                            object_id: 1,
+                            object_interface: "wl_display".to_string(),
+                            message: "exceeded per-client active zwp_linux_buffer_params_v1 limit"
+                                .to_string(),
+                        },
+                    );
+                    return;
+                }
+            }
+            if !state.dmabuf_quota.try_acquire_param() {
+                if let Some(ref cq) = client_quota {
+                    cq.release_param();
+                }
+                data_init.init(params_id, DmaBufParamsState::invalid());
+                client.kill(
+                    dhandle,
+                    wayland_server::backend::protocol::ProtocolError {
+                        code: 2u32, // WL_DISPLAY_ERROR_NO_MEMORY
+                        object_id: 1,
+                        object_interface: "wl_display".to_string(),
+                        message: "exceeded global active zwp_linux_buffer_params_v1 limit"
+                            .to_string(),
+                    },
+                );
+                return;
+            }
+            data_init.init(
+                params_id,
+                DmaBufParamsState::new_with_quota(Arc::clone(&state.dmabuf_quota), client_quota),
+            );
         }
     }
 }
@@ -2405,6 +2804,19 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, DmaBufParamsSt
                     );
                     return;
                 }
+                if !data.try_reserve_fd() {
+                    drop(fd);
+                    client.kill(
+                        dhandle,
+                        wayland_server::backend::protocol::ProtocolError {
+                            code: 2u32, // WL_DISPLAY_ERROR_NO_MEMORY
+                            object_id: 1,
+                            object_interface: "wl_display".to_string(),
+                            message: "exceeded DMA-BUF active file descriptor quota".to_string(),
+                        },
+                    );
+                    return;
+                }
                 planes.push(DmaBufPlane {
                     fd,
                     plane_idx,
@@ -2420,10 +2832,20 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, DmaBufParamsSt
                 flags,
             } => match validate_dmabuf_params(data, width, height, format, flags.into()) {
                 Ok(buf_data) => {
+                    let Some(lease) = data.try_transfer_to_buffer_lease(buf_data.planes.len())
+                    else {
+                        drop(buf_data);
+                        data.discard_unconsumed_planes();
+                        resource.failed();
+                        return;
+                    };
                     match client.create_resource::<wl_buffer::WlBuffer, _, CompositorState>(
                         dhandle,
                         1,
-                        WaylandBufferData::DmaBuf(Arc::new(buf_data)),
+                        WaylandBufferData::DmaBuf {
+                            data: Arc::new(buf_data),
+                            _lease: lease,
+                        },
                     ) {
                         Ok(buf) => resource.created(&buf),
                         Err(_) => resource.failed(),
@@ -2442,16 +2864,49 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, DmaBufParamsSt
                 flags,
             } => match validate_dmabuf_params(data, width, height, format, flags.into()) {
                 Ok(buf_data) => {
-                    data_init.init(buffer_id, WaylandBufferData::DmaBuf(Arc::new(buf_data)));
+                    let Some(lease) = data.try_transfer_to_buffer_lease(buf_data.planes.len())
+                    else {
+                        drop(buf_data);
+                        data.discard_unconsumed_planes();
+                        data_init.init(buffer_id, WaylandBufferData::Invalid);
+                        client.kill(
+                            dhandle,
+                            wayland_server::backend::protocol::ProtocolError {
+                                code: 2u32, // WL_DISPLAY_ERROR_NO_MEMORY
+                                object_id: 1,
+                                object_interface: "wl_display".to_string(),
+                                message: "exceeded active DMA-BUF wl_buffer quota".to_string(),
+                            },
+                        );
+                        return;
+                    };
+                    data_init.init(
+                        buffer_id,
+                        WaylandBufferData::DmaBuf {
+                            data: Arc::new(buf_data),
+                            _lease: lease,
+                        },
+                    );
                 }
                 Err((err_code, msg)) => {
                     data_init.init(buffer_id, WaylandBufferData::Invalid);
                     resource.post_error(err_code, msg);
                 }
             },
-            zwp_linux_buffer_params_v1::Request::Destroy => {}
+            zwp_linux_buffer_params_v1::Request::Destroy => {
+                data.release_all();
+            }
             _ => {}
         }
+    }
+
+    fn destroyed(
+        _state: &mut Self,
+        _client: ClientId,
+        _resource: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        data: &DmaBufParamsState,
+    ) {
+        data.release_all();
     }
 }
 
@@ -2699,7 +3154,7 @@ impl Dispatch<z_glass_shell_v1::ZGlassShellV1, ()> for CompositorState {
             );
             if conflict {
                 resource.post_error(
-                    0u32,
+                    z_glass_shell_v1::Error::Role,
                     "wl_surface already has a z_glass_surface_v1 or inner-content role bound",
                 );
             }
@@ -2899,7 +3354,7 @@ impl Dispatch<z_glass_surface_v1::ZGlassSurfaceV1, GlassSurfaceUserData> for Com
                     Some(surf) => {
                         if surf.client().is_none_or(|c| c.id() != client.id()) {
                             resource.post_error(
-                                0u32,
+                                z_glass_surface_v1::Error::InvalidSurface,
                                 "inner wl_surface does not belong to calling client",
                             );
                             return;
@@ -2930,7 +3385,7 @@ impl Dispatch<z_glass_surface_v1::ZGlassSurfaceV1, GlassSurfaceUserData> for Com
                             }
                         }
                         if let Some(msg) = role_error {
-                            resource.post_error(0u32, msg);
+                            resource.post_error(z_glass_surface_v1::Error::Role, msg);
                             return;
                         }
 
@@ -3072,6 +3527,121 @@ fn ensure_secure_runtime_dir(runtime_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 严格校验 Wayland 套接字名称（F-04）：
+/// 必须是单段纯文件名（拒绝空串、`.`、`..`、`/`、`\`、`\0`、控制字符及 `.lock` 后缀），
+/// 且拼接后的绝对路径长度不得超过 Linux `sockaddr_un.sun_path` 的 107 字节上限，
+/// 杜绝路径穿越与越界任意文件删除风险。
+pub fn validate_socket_name(runtime_dir: &Path, socket_name: &str) -> std::io::Result<()> {
+    use std::path::Component;
+
+    if socket_name.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Wayland socket name cannot be empty",
+        ));
+    }
+    if socket_name == "." || socket_name == ".." {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Wayland socket name '{socket_name}'"),
+        ));
+    }
+    if socket_name.contains('/')
+        || socket_name.contains('\\')
+        || socket_name.contains('\0')
+        || socket_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Wayland socket name '{socket_name}' must be a single path segment without separators or control characters"
+            ),
+        ));
+    }
+    if socket_name.ends_with(".lock") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Wayland socket name '{socket_name}' must not end with '.lock'"),
+        ));
+    }
+    let mut comps = Path::new(socket_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Wayland socket name '{socket_name}' must be a single normal filename"),
+            ));
+        }
+    }
+
+    let socket_path = runtime_dir.join(socket_name);
+    #[cfg(unix)]
+    let path_bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        socket_path.as_os_str().as_bytes().len()
+    };
+    #[cfg(not(unix))]
+    let path_bytes = socket_path.to_string_lossy().len();
+
+    // Linux sockaddr_un.sun_path 为 108 字节（含结尾 NUL），最大有效路径 107 字节
+    const MAX_UNIX_SUN_PATH_BYTES: usize = 107;
+    if path_bytes > MAX_UNIX_SUN_PATH_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Wayland socket path '{}' is {} bytes, exceeding sockaddr_un.sun_path limit ({} bytes)",
+                socket_path.display(),
+                path_bytes,
+                MAX_UNIX_SUN_PATH_BYTES
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 仅安全清理残留的 Unix 套接字或 `.lock` 常规文件，拒绝删除符号链接、目录或无关普通文件
+fn remove_stale_socket_artifact(path: &Path, expect_socket: bool) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || ft.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to remove symlink or directory at Wayland socket artifact '{}'",
+                path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if expect_socket && !ft.is_socket() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "refusing to remove non-socket file at Wayland socket path '{}'",
+                    path.display()
+                ),
+            ));
+        }
+        if !expect_socket && !ft.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to remove non-regular file at Wayland lock path '{}'",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    std::fs::remove_file(path)
+}
+
 /// 封装真实 Wayland Display 与 Unix Socket 监听循环
 pub struct WaylandCompositorServer {
     pub display: Display<CompositorState>,
@@ -3101,6 +3671,8 @@ impl WaylandCompositorServer {
         height: u32,
         advertise_dmabuf: bool,
     ) -> std::io::Result<Self> {
+        validate_socket_name(runtime_dir, socket_name)?;
+
         #[cfg(unix)]
         ensure_secure_runtime_dir(runtime_dir)?;
         #[cfg(not(unix))]
@@ -3108,8 +3680,8 @@ impl WaylandCompositorServer {
 
         let socket_path = runtime_dir.join(socket_name);
         let lock_path = runtime_dir.join(format!("{socket_name}.lock"));
-        let _ = std::fs::remove_file(&socket_path);
-        let _ = std::fs::remove_file(&lock_path);
+        remove_stale_socket_artifact(&socket_path, true)?;
+        remove_stale_socket_artifact(&lock_path, false)?;
 
         let display: Display<CompositorState> =
             Display::new().map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -4729,6 +5301,504 @@ mod tests {
         assert!(
             frame.inner_dmabuf.is_some(),
             "CommittedFrame::inner_dmabuf must be populated"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_client_underlay_hijack_and_focus_stealing_are_blocked_and_shm_releases_immediately() {
+        use harness_glass_protocol::client::{
+            z_glass_shell_v1 as c_gshell, z_glass_surface_v1 as c_gsurf,
+        };
+        use std::os::unix::io::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer as c_buf, wl_compositor as c_comp, wl_keyboard as c_kb, wl_pointer as c_ptr,
+            wl_registry as c_registry, wl_seat as c_seat, wl_shm as c_shm, wl_shm_pool as c_pool,
+            wl_surface as c_surface,
+        };
+        use wayland_client::{Connection, Dispatch as CDispatch, QueueHandle};
+
+        #[derive(Default)]
+        struct IsoClient {
+            compositor: Option<c_comp::WlCompositor>,
+            shm: Option<c_shm::WlShm>,
+            seat: Option<c_seat::WlSeat>,
+            glass_shell: Option<c_gshell::ZGlassShellV1>,
+            pointer: Option<c_ptr::WlPointer>,
+            keyboard: Option<c_kb::WlKeyboard>,
+            shm_releases: usize,
+            pointer_events: usize,
+            key_events: usize,
+        }
+        impl CDispatch<c_registry::WlRegistry, ()> for IsoClient {
+            fn event(
+                state: &mut Self,
+                reg: &c_registry::WlRegistry,
+                ev: c_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let c_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    if interface == "wl_compositor" && state.compositor.is_none() {
+                        state.compositor = Some(reg.bind(name, version.min(4), qh, ()));
+                    } else if interface == "wl_shm" && state.shm.is_none() {
+                        state.shm = Some(reg.bind(name, 1, qh, ()));
+                    } else if interface == "wl_seat" && state.seat.is_none() {
+                        let seat: c_seat::WlSeat = reg.bind(name, version.min(5), qh, ());
+                        state.pointer = Some(seat.get_pointer(qh, ()));
+                        state.keyboard = Some(seat.get_keyboard(qh, ()));
+                        state.seat = Some(seat);
+                    } else if interface == "z_glass_shell_v1" && state.glass_shell.is_none() {
+                        state.glass_shell = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
+                }
+            }
+        }
+        impl CDispatch<c_comp::WlCompositor, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_comp::WlCompositor, _: c_comp::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_surface::WlSurface, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_surface::WlSurface, _: c_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_shm::WlShm, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_shm::WlShm, _: c_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_pool::WlShmPool, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_pool::WlShmPool, _: c_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_buf::WlBuffer, ()> for IsoClient {
+            fn event(
+                state: &mut Self,
+                _: &c_buf::WlBuffer,
+                ev: c_buf::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(ev, c_buf::Event::Release) {
+                    state.shm_releases += 1;
+                }
+            }
+        }
+        impl CDispatch<c_seat::WlSeat, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_seat::WlSeat, _: c_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_ptr::WlPointer, ()> for IsoClient {
+            fn event(
+                state: &mut Self,
+                _: &c_ptr::WlPointer,
+                ev: c_ptr::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(ev, c_ptr::Event::Motion { .. } | c_ptr::Event::Enter { .. }) {
+                    state.pointer_events += 1;
+                }
+            }
+        }
+        impl CDispatch<c_kb::WlKeyboard, ()> for IsoClient {
+            fn event(
+                state: &mut Self,
+                _: &c_kb::WlKeyboard,
+                ev: c_kb::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(ev, c_kb::Event::Key { .. }) {
+                    state.key_events += 1;
+                }
+            }
+        }
+        impl CDispatch<c_gshell::ZGlassShellV1, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_gshell::ZGlassShellV1, _: c_gshell::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_gsurf::ZGlassSurfaceV1, ()> for IsoClient {
+            fn event(_: &mut Self, _: &c_gsurf::ZGlassSurfaceV1, _: c_gsurf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("lg-wl-f01-")
+            .tempdir()
+            .expect("tempdir");
+        let mut server =
+            WaylandCompositorServer::start(dir.path(), "wayland-f01-0", 320, 200).expect("server");
+
+        let connect = |path: &Path| {
+            let stream = UnixStream::connect(path).expect("connect");
+            let conn = Connection::from_socket(stream).expect("conn");
+            let eq = conn.new_event_queue::<IsoClient>();
+            let qh = eq.handle();
+            let _reg = conn.display().get_registry(&qh, ());
+            conn.flush().unwrap();
+            (conn, eq, qh, IsoClient::default())
+        };
+        let (conn_a, mut eq_a, qh_a, mut client_a) = connect(&server.socket_path);
+        let (conn_b, mut eq_b, qh_b, mut client_b) = connect(&server.socket_path);
+
+        for _ in 0..16 {
+            server.poll_once().unwrap();
+            for (conn, eq, st) in [
+                (&conn_a, &mut eq_a, &mut client_a),
+                (&conn_b, &mut eq_b, &mut client_b),
+            ] {
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq.dispatch_pending(st);
+            }
+            if client_a.glass_shell.is_some()
+                && client_a.seat.is_some()
+                && client_b.glass_shell.is_some()
+                && client_b.seat.is_some()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let (w, h) = (32i32, 32i32);
+        let make_solid_buf = |shm: &c_shm::WlShm, qh: &QueueHandle<IsoClient>, px: [u8; 4]| {
+            let mut data = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                data.extend_from_slice(&px);
+            }
+            let fd = make_memfd(&data);
+            let pool = shm.create_pool(fd.as_fd(), w * h * 4, qh, ());
+            let buf = pool.create_buffer(0, w, h, w * 4, c_shm::Format::Argb8888, qh, ());
+            (fd, pool, buf)
+        };
+
+        // 客户端 A 提交 Underlay + Glass Overlay 建立初始焦点
+        let underlay_a = client_a.compositor.as_ref().unwrap().create_surface(&qh_a, ());
+        let overlay_a = client_a.compositor.as_ref().unwrap().create_surface(&qh_a, ());
+        let _gsurf_a = client_a
+            .glass_shell
+            .as_ref()
+            .unwrap()
+            .get_glass_surface(&overlay_a, &qh_a, ());
+        let (_fdu_a, _pu_a, bu_a) =
+            make_solid_buf(client_a.shm.as_ref().unwrap(), &qh_a, [0x11, 0x22, 0x33, 0xFF]);
+        let (_fdo_a, _po_a, bo_a) =
+            make_solid_buf(client_a.shm.as_ref().unwrap(), &qh_a, [0x44, 0x55, 0x66, 0xFF]);
+        underlay_a.attach(Some(&bu_a), 0, 0);
+        underlay_a.commit();
+        overlay_a.attach(Some(&bo_a), 0, 0);
+        overlay_a.commit();
+        conn_a.flush().unwrap();
+
+        for _ in 0..16 {
+            server.poll_once().unwrap();
+            let _ = server.display.flush_clients();
+            if let Some(g) = conn_a.prepare_read() {
+                let _ = g.read();
+            }
+            let _ = eq_a.dispatch_pending(&mut client_a);
+            if server.state.latest_frame.is_some() && client_a.shm_releases >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // F-08：SHM 缓冲在单次 commit 拷贝完成后必须立即收到 wl_buffer.release
+        assert_eq!(
+            client_a.shm_releases, 2,
+            "both underlay and overlay SHM buffers must be released immediately after CPU copy"
+        );
+        let active_a_id = server
+            .state
+            .active_surface
+            .as_ref()
+            .expect("client A active surface")
+            .id();
+
+        // 客户端 B 尝试：(1) 提交普通 wl_surface 覆盖 Underlay；(2) attach(None) 清空 Underlay；(3) 提交 Glass Overlay 抢占焦点
+        let underlay_b = client_b.compositor.as_ref().unwrap().create_surface(&qh_b, ());
+        let overlay_b = client_b.compositor.as_ref().unwrap().create_surface(&qh_b, ());
+        let _gsurf_b = client_b
+            .glass_shell
+            .as_ref()
+            .unwrap()
+            .get_glass_surface(&overlay_b, &qh_b, ());
+        let (_fdu_b, _pu_b, bu_b) =
+            make_solid_buf(client_b.shm.as_ref().unwrap(), &qh_b, [0xEE, 0xDD, 0xCC, 0xFF]);
+        let (_fdo_b, _po_b, bo_b) =
+            make_solid_buf(client_b.shm.as_ref().unwrap(), &qh_b, [0x99, 0x88, 0x77, 0xFF]);
+        underlay_b.attach(Some(&bu_b), 0, 0);
+        underlay_b.commit();
+        underlay_b.attach(None, 0, 0);
+        underlay_b.commit();
+        overlay_b.attach(Some(&bo_b), 0, 0);
+        overlay_b.commit();
+        conn_b.flush().unwrap();
+
+        for _ in 0..12 {
+            server.poll_once().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // 发送指针与键盘事件：只应路由给焦点客户端 A，客户端 B 不得窃取输入
+        server.state.send_pointer_motion(100.0, 80.0);
+        server.state.send_key(30, true);
+        let _ = server.display.flush_clients();
+        for _ in 0..12 {
+            server.poll_once().unwrap();
+            let _ = server.display.flush_clients();
+            for (conn, eq, st) in [
+                (&conn_a, &mut eq_a, &mut client_a),
+                (&conn_b, &mut eq_b, &mut client_b),
+            ] {
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq.dispatch_pending(st);
+            }
+            if client_a.pointer_events > 0 && client_a.key_events > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            server.state.active_surface.as_ref().unwrap().id(),
+            active_a_id,
+            "background glass client commit must not steal active_surface focus"
+        );
+        let frame = server.state.latest_frame.as_ref().unwrap();
+        assert_eq!(
+            &frame.underlay_bgra.as_ref().expect("client A underlay intact")[0..4],
+            &[0x11, 0x22, 0x33, 0xFF],
+            "foreign client underlay commit/detach must not hijack or clear active underlay"
+        );
+        assert_eq!(
+            &frame.bgra_pixels[0..4],
+            &[0x44, 0x55, 0x66, 0xFF],
+            "foreign client overlay commit must not overwrite active latest_frame"
+        );
+        assert!(client_a.pointer_events > 0 && client_a.key_events > 0);
+        assert_eq!(
+            client_b.pointer_events, 0,
+            "unfocused client B must not receive pointer events"
+        );
+        assert_eq!(
+            client_b.key_events, 0,
+            "unfocused client B must not receive keyboard events"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dmabuf_per_client_quota_blocks_fd_exhaustion_without_affecting_healthy_client() {
+        use std::os::unix::io::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{wl_buffer as c_buf, wl_registry as c_registry};
+        use wayland_client::{Connection, Dispatch as CDispatch, QueueHandle};
+        use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+            zwp_linux_buffer_params_v1 as c_params, zwp_linux_dmabuf_v1 as c_dmabuf,
+        };
+
+        #[derive(Default)]
+        struct DmaClient {
+            dmabuf: Option<c_dmabuf::ZwpLinuxDmabufV1>,
+        }
+        impl CDispatch<c_registry::WlRegistry, ()> for DmaClient {
+            fn event(
+                state: &mut Self,
+                reg: &c_registry::WlRegistry,
+                ev: c_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let c_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    if interface == "zwp_linux_dmabuf_v1" && state.dmabuf.is_none() {
+                        state.dmabuf = Some(reg.bind(name, version.min(3), qh, ()));
+                    }
+                }
+            }
+        }
+        impl CDispatch<c_dmabuf::ZwpLinuxDmabufV1, ()> for DmaClient {
+            fn event(_: &mut Self, _: &c_dmabuf::ZwpLinuxDmabufV1, _: c_dmabuf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_params::ZwpLinuxBufferParamsV1, ()> for DmaClient {
+            fn event(_: &mut Self, _: &c_params::ZwpLinuxBufferParamsV1, _: c_params::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl CDispatch<c_buf::WlBuffer, ()> for DmaClient {
+            fn event(_: &mut Self, _: &c_buf::WlBuffer, _: c_buf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("lg-wl-f02-")
+            .tempdir()
+            .expect("tempdir");
+        let mut server = WaylandCompositorServer::start_with_dmabuf(
+            dir.path(),
+            "wayland-f02-0",
+            320,
+            200,
+            true,
+        )
+        .expect("server");
+
+        let connect = |path: &Path| {
+            let stream = UnixStream::connect(path).expect("connect");
+            let conn = Connection::from_socket(stream).expect("conn");
+            let eq = conn.new_event_queue::<DmaClient>();
+            let qh = eq.handle();
+            let _reg = conn.display().get_registry(&qh, ());
+            conn.flush().unwrap();
+            (conn, eq, qh, DmaClient::default())
+        };
+        let (conn_bad, mut eq_bad, qh_bad, mut bad) = connect(&server.socket_path);
+        let (conn_ok, mut eq_ok, qh_ok, mut ok) = connect(&server.socket_path);
+
+        for _ in 0..16 {
+            server.poll_once().unwrap();
+            for (conn, eq, st) in [
+                (&conn_bad, &mut eq_bad, &mut bad),
+                (&conn_ok, &mut eq_ok, &mut ok),
+            ] {
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq.dispatch_pending(st);
+            }
+            if bad.dmabuf.is_some() && ok.dmabuf.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // 恶意客户端连续申请超出单客户端上限的 params（不销毁），必须触发协议断开而不影响健康客户端
+        let mut leaked_params = Vec::new();
+        for _ in 0..=(MAX_CLIENT_DMABUF_PARAMS + 2) {
+            leaked_params.push(bad.dmabuf.as_ref().unwrap().create_params(&qh_bad, ()));
+        }
+        let _ = conn_bad.flush();
+        let mut bad_killed = false;
+        for _ in 0..20 {
+            server.poll_once().unwrap();
+            let _ = server.display.flush_clients();
+            if let Some(g) = conn_bad.prepare_read() {
+                if g.read().is_err() {
+                    bad_killed = true;
+                    break;
+                }
+            }
+            if eq_bad.dispatch_pending(&mut bad).is_err() || conn_bad.protocol_error().is_some() {
+                bad_killed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            bad_killed,
+            "abusive client exceeding MAX_CLIENT_DMABUF_PARAMS must be disconnected"
+        );
+        drop(leaked_params);
+        drop(conn_bad);
+
+        // 健康客户端可以正常创建 DMA-BUF wl_buffer，并在销毁后彻底归还全部全局配额
+        let fd = make_memfd(&vec![0x55u8; 64 * 64 * 4]);
+        let params = ok.dmabuf.as_ref().unwrap().create_params(&qh_ok, ());
+        params.add(fd.as_fd(), 0, 0, 64 * 4, 0, 0);
+        let buf = params.create_immed(
+            64,
+            64,
+            crate::dmabuf::DRM_FORMAT_ARGB8888,
+            c_params::Flags::empty(),
+            &qh_ok,
+            (),
+        );
+        conn_ok.flush().unwrap();
+        for _ in 0..10 {
+            server.poll_once().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(conn_ok.protocol_error().is_none());
+        assert_eq!(server.state.dmabuf_quota.active_buffers.load(Ordering::Acquire), 1);
+        assert_eq!(server.state.dmabuf_quota.active_fds.load(Ordering::Acquire), 1);
+
+        params.destroy();
+        buf.destroy();
+        conn_ok.flush().unwrap();
+        for _ in 0..12 {
+            server.poll_once().unwrap();
+            if server.state.dmabuf_quota.active_params.load(Ordering::Acquire) == 0
+                && server.state.dmabuf_quota.active_buffers.load(Ordering::Acquire) == 0
+                && server.state.dmabuf_quota.active_fds.load(Ordering::Acquire) == 0
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(server.state.dmabuf_quota.active_params.load(Ordering::Acquire), 0);
+        assert_eq!(server.state.dmabuf_quota.active_buffers.load(Ordering::Acquire), 0);
+        assert_eq!(server.state.dmabuf_quota.active_fds.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_name_validation_rejects_traversal_absolute_and_oversized_paths_without_deleting_files()
+    {
+        let root = tempfile::Builder::new()
+            .prefix("lg-wl-f04-")
+            .tempdir()
+            .expect("tempdir");
+        let runtime_dir = root.path().join("run");
+        std::fs::create_dir_all(&runtime_dir).expect("mkdir");
+        let victim_outside = root.path().join("victim");
+        std::fs::write(&victim_outside, b"do-not-delete").expect("write victim");
+        let regular_inside = runtime_dir.join("regular_file");
+        std::fs::write(&regular_inside, b"keep-me").expect("write regular");
+
+        let oversized = "a".repeat(120);
+        let invalid_names = [
+            "",
+            ".",
+            "..",
+            "../victim",
+            "/tmp/evil-socket",
+            "sub/wayland-0",
+            "wayland-0.lock",
+            "bad\x01name",
+            oversized.as_str(),
+        ];
+        for name in invalid_names {
+            let err = WaylandCompositorServer::start(&runtime_dir, name, 320, 200)
+                .err()
+                .unwrap_or_else(|| panic!("expected invalid socket name '{name}' to fail"));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "socket name '{name}' should fail with InvalidInput, got {err:?}"
+            );
+        }
+        assert!(
+            victim_outside.exists(),
+            "victim file outside runtime_dir must never be deleted"
+        );
+
+        // 同目录下若存在同名普通文件而非 Unix socket，启动时也必须拒绝覆盖/删除
+        let err_reg = WaylandCompositorServer::start(&runtime_dir, "regular_file", 320, 200)
+            .err()
+            .expect("refuse to delete non-socket regular file");
+        assert_eq!(err_reg.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            regular_inside.exists(),
+            "regular file inside runtime_dir must not be deleted as a stale socket"
         );
     }
 }

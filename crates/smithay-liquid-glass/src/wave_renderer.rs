@@ -30,7 +30,7 @@ pub struct WaveSweepRenderer {
     has_custom_prev_frame: AtomicBool,
     descriptor_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
-    descriptor_set: vk::DescriptorSet,
+    descriptor_sets: Vec<vk::DescriptorSet>,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     vert_module: vk::ShaderModule,
@@ -53,13 +53,14 @@ impl WaveSweepRenderer {
         vert_spv: &[u32],
         frag_spv: &[u32],
     ) -> Result<Self, vk::Result> {
-        Self::new_with_particles_and_cache(
+        Self::new_with_slots_and_cache(
             device,
             color_format,
             backdrop,
             vert_spv,
             frag_spv,
             None,
+            1,
             vk::PipelineCache::null(),
         )
     }
@@ -76,18 +77,19 @@ impl WaveSweepRenderer {
         frag_spv: &[u32],
         pipeline_cache: vk::PipelineCache,
     ) -> Result<Self, vk::Result> {
-        Self::new_with_particles_and_cache(
+        Self::new_with_slots_and_cache(
             device,
             color_format,
             backdrop,
             vert_spv,
             frag_spv,
             None,
+            1,
             pipeline_cache,
         )
     }
 
-    /// 创建包含可选 GPU 实例化动态微粒管线的全屏液态折射波渲染器（复用 `VkPipelineCache`）。
+    /// 创建包含可选 GPU 实例化动态微粒管线的全屏液态折射波渲染器（单槽兼容入口，复用 `VkPipelineCache`）。
     ///
     /// # Safety
     /// 同 [`Self::new`]；若提供 `particle_spvs`，其必须为合法的 `wave_particles.vert` / `wave_particles.frag` SPIR-V 字节码。
@@ -98,6 +100,34 @@ impl WaveSweepRenderer {
         vert_spv: &[u32],
         frag_spv: &[u32],
         particle_spvs: Option<(&[u32], &[u32])>,
+        pipeline_cache: vk::PipelineCache,
+    ) -> Result<Self, vk::Result> {
+        Self::new_with_slots_and_cache(
+            device,
+            color_format,
+            backdrop,
+            vert_spv,
+            frag_spv,
+            particle_spvs,
+            1,
+            pipeline_cache,
+        )
+    }
+
+    /// 创建支持多帧并发（每帧槽位独立 `VkDescriptorSet`）的液态折射波 + 动态微粒渲染器：
+    /// 首次按需绑定 `uPrevFrame` 快照时仅更新当前已完成 Fence 的槽位描述符，彻底消除热路径 `device_wait_idle()` 停顿。
+    ///
+    /// # Safety
+    /// 同 [`Self::new_with_particles_and_cache`]。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new_with_slots_and_cache(
+        device: ash::Device,
+        color_format: vk::Format,
+        backdrop: &BackdropMipPyramid,
+        vert_spv: &[u32],
+        frag_spv: &[u32],
+        particle_spvs: Option<(&[u32], &[u32])>,
+        descriptor_slots: usize,
         pipeline_cache: vk::PipelineCache,
     ) -> Result<Self, vk::Result> {
         struct InitCleanup<'a> {
@@ -146,6 +176,7 @@ impl WaveSweepRenderer {
             }
         }
 
+        let slot_count = descriptor_slots.clamp(1, 3);
         let mut cleanup = InitCleanup {
             device: &device,
             descriptor_set_layout: None,
@@ -179,41 +210,44 @@ impl WaveSweepRenderer {
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 2,
+            descriptor_count: (slot_count * 2) as u32,
         }];
         let descriptor_pool = device.create_descriptor_pool(
             &vk::DescriptorPoolCreateInfo::default()
                 .pool_sizes(&pool_sizes)
-                .max_sets(1),
+                .max_sets(slot_count as u32),
             None,
         )?;
         cleanup.descriptor_pool = Some(descriptor_pool);
 
-        let descriptor_set = device.allocate_descriptor_sets(
+        let set_layouts = vec![descriptor_set_layout; slot_count];
+        let descriptor_sets = device.allocate_descriptor_sets(
             &vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(descriptor_pool)
-                .set_layouts(std::slice::from_ref(&descriptor_set_layout)),
-        )?[0];
+                .set_layouts(&set_layouts),
+        )?;
 
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(backdrop.sampler)
             .image_view(backdrop.full_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        device.update_descriptor_sets(
-            &[
-                vk::WriteDescriptorSet::default()
-                    .dst_set(descriptor_set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&img_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(descriptor_set)
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&img_info),
-            ],
-            &[],
-        );
+        for &ds in &descriptor_sets {
+            device.update_descriptor_sets(
+                &[
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&img_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&img_info),
+                ],
+                &[],
+            );
+        }
 
         let push_range = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
@@ -346,7 +380,7 @@ impl WaveSweepRenderer {
             has_custom_prev_frame: AtomicBool::new(false),
             descriptor_set_layout,
             descriptor_pool,
-            descriptor_set,
+            descriptor_sets,
             pipeline_layout,
             pipeline,
             vert_module,
@@ -362,56 +396,75 @@ impl WaveSweepRenderer {
         self.mip_lod_bias = bias;
     }
 
-    /// 输出分辨率变更并重建 `BackdropMipPyramid` 后重新绑定背景纹理描述符；
+    /// 返回当前分配的并发描述符槽位数
+    pub fn descriptor_slot_count(&self) -> usize {
+        self.descriptor_sets.len()
+    }
+
+    /// 输出分辨率变更并重建 `BackdropMipPyramid` 后重新绑定所有槽位的背景纹理描述符；
     /// 若尚未绑定独立旧帧快照，则同步更新 `binding = 1 (uPrevFrame)` 防止悬垂描述符。
     ///
     /// # Safety
-    /// 调用前必须确保 GPU 不再引用当前 `descriptor_set`（例如已完成上一帧 Fence 同步）。
+    /// 调用前必须确保 GPU 不再引用任何槽位的 `descriptor_sets`（例如已调用 `device_wait_idle`）。
     pub unsafe fn rebind_backdrop(&self, backdrop: &BackdropMipPyramid) {
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(backdrop.sampler)
             .image_view(backdrop.full_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        if self.has_custom_prev_frame.load(Ordering::Acquire) {
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(self.descriptor_set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&img_info)],
-                &[],
-            );
-        } else {
-            self.device.update_descriptor_sets(
-                &[
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(self.descriptor_set)
+        let custom_prev = self.has_custom_prev_frame.load(Ordering::Acquire);
+        for &ds in &self.descriptor_sets {
+            if custom_prev {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
                         .dst_binding(0)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&img_info),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(self.descriptor_set)
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&img_info),
-                ],
-                &[],
-            );
+                        .image_info(&img_info)],
+                    &[],
+                );
+            } else {
+                self.device.update_descriptor_sets(
+                    &[
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&img_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&img_info),
+                    ],
+                    &[],
+                );
+            }
         }
     }
 
-    /// 将独立的旧帧快照纹理绑定到 `binding = 1 (uPrevFrame)`，供双内容波浪翻面转场采样。
+    /// 将独立的旧帧快照纹理绑定到所有槽位的 `binding = 1 (uPrevFrame)`。
     ///
     /// # Safety
-    /// 调用前必须确保 GPU 不再引用当前 `descriptor_set`，且 `view` 在解绑前持续有效。
+    /// 调用前必须确保 GPU 不再引用任何槽位的 `descriptor_sets`，且 `view` 在解绑前持续有效。
     pub unsafe fn bind_prev_frame(&self, sampler: vk::Sampler, view: vk::ImageView) {
+        for slot in 0..self.descriptor_sets.len() {
+            self.bind_prev_frame_slot(slot, sampler, view);
+        }
+    }
+
+    /// 仅更新指定并发槽位 `slot` 的 `binding = 1 (uPrevFrame)`（调用方已等待该槽位 Fence，**无需 `device_wait_idle()`**）。
+    ///
+    /// # Safety
+    /// 调用前必须确保 GPU 不再引用 `descriptor_sets[slot % len]`，且 `view` 在该槽位解绑前持续有效。
+    pub unsafe fn bind_prev_frame_slot(&self, slot: usize, sampler: vk::Sampler, view: vk::ImageView) {
+        let ds = self.descriptor_sets[slot % self.descriptor_sets.len()];
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(sampler)
             .image_view(view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         self.device.update_descriptor_sets(
             &[vk::WriteDescriptorSet::default()
-                .dst_set(self.descriptor_set)
+                .dst_set(ds)
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&img_info)],
@@ -420,30 +473,32 @@ impl WaveSweepRenderer {
         self.has_custom_prev_frame.store(true, Ordering::Release);
     }
 
-    /// 在销毁旧帧快照（如窗口缩放）前，将 `binding = 1 (uPrevFrame)` 安全回退绑定到 `backdrop`。
+    /// 在销毁旧帧快照（如窗口缩放）前，将所有槽位的 `binding = 1 (uPrevFrame)` 安全回退绑定到 `backdrop`。
     ///
     /// # Safety
-    /// 调用前必须确保 GPU 不再引用当前 `descriptor_set`。
+    /// 调用前必须确保 GPU 不再引用任何槽位的 `descriptor_sets`。
     pub unsafe fn reset_prev_frame_to_backdrop(&self, backdrop: &BackdropMipPyramid) {
         self.has_custom_prev_frame.store(false, Ordering::Release);
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(backdrop.sampler)
             .image_view(backdrop.full_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        self.device.update_descriptor_sets(
-            &[vk::WriteDescriptorSet::default()
-                .dst_set(self.descriptor_set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&img_info)],
-            &[],
-        );
+        for &ds in &self.descriptor_sets {
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_info)],
+                &[],
+            );
+        }
     }
 
-    /// 在已开启的 Vulkan 1.3 Dynamic Rendering 内录制全屏色波（及可选 64/89 实例化微粒）绘制命令。
+    /// 在已开启的 Vulkan 1.3 Dynamic Rendering 内录制全屏色波（单槽兼容入口）。
     ///
     /// # Safety
-    /// 调用方必须确保 `cmd` 处于已开启的 `cmd_begin_rendering` 录制状态且关联的 `BackdropMipPyramid`（以及启用 `SWEEP_FLAG_DISSOLVE_PREV` 时的 `uPrevFrame`）处于 `SHADER_READ_ONLY_OPTIMAL` 布局。
+    /// 同 [`Self::record_draw_slot`]。
     pub unsafe fn record_draw(
         &self,
         cmd: vk::CommandBuffer,
@@ -451,9 +506,25 @@ impl WaveSweepRenderer {
         screen_height: f32,
         params: &SweepWaveParams,
     ) {
+        self.record_draw_slot(cmd, 0, screen_width, screen_height, params);
+    }
+
+    /// 在已开启的 Vulkan 1.3 Dynamic Rendering 内绑定指定并发槽位描述符并录制全屏色波（及可选 64/89 实例化微粒）。
+    ///
+    /// # Safety
+    /// 调用方必须确保 `cmd` 处于已开启的 `cmd_begin_rendering` 录制状态且关联的 `BackdropMipPyramid`（以及启用 `SWEEP_FLAG_DISSOLVE_PREV` 时的 `uPrevFrame`）处于 `SHADER_READ_ONLY_OPTIMAL` 布局。
+    pub unsafe fn record_draw_slot(
+        &self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        screen_width: f32,
+        screen_height: f32,
+        params: &SweepWaveParams,
+    ) {
         if !params.active {
             return;
         }
+        let ds = self.descriptor_sets[slot % self.descriptor_sets.len()];
         self.device
             .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
         self.device.cmd_bind_descriptor_sets(
@@ -461,7 +532,7 @@ impl WaveSweepRenderer {
             vk::PipelineBindPoint::GRAPHICS,
             self.pipeline_layout,
             0,
-            &[self.descriptor_set],
+            &[ds],
             &[],
         );
         let pc = WavePush {

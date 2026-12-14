@@ -211,8 +211,17 @@ pub fn run_real_dmabuf_interop_test(
     };
 
     let mut engine = unsafe {
-        VulkanGlassEngine::new_with_config(width, height, Atmosphere::GalleryDark, &[], false, &cfg)
+        VulkanGlassEngine::try_new_with_config(
+            width,
+            height,
+            Atmosphere::GalleryDark,
+            &[],
+            false,
+            &cfg,
+        )?
     };
+    // 仅在无 /dev/udmabuf 的容器 CPU 软件光栅化自测路径显式允许 OPAQUE_FD 回退
+    engine.allow_sw_opaque_fd = engine.hw_caps.is_software_or_vm;
     if !engine.resolved_cfg.use_dmabuf {
         return Err(format!(
             "Vulkan device '{}' does not support VK_EXT_external_memory_dma_buf + VK_KHR_external_memory_fd",
@@ -498,6 +507,7 @@ mod tests {
         let mut engine = unsafe {
             VulkanGlassEngine::new_with_config(width, height, Atmosphere::GalleryDark, &[], false, &cfg)
         };
+        engine.allow_sw_opaque_fd = engine.hw_caps.is_software_or_vm;
         if !engine.resolved_cfg.use_dmabuf {
             return;
         }

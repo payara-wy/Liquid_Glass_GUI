@@ -14,7 +14,9 @@ use smithay_liquid_glass::{
     ResolvedRuntimeConfig, SweepWaveParams, VulkanPipelineCache, WaveSweepRenderer,
 };
 
-use crate::dmabuf::{import_dmabuf_to_vulkan, DmaBufBufferData, ImportedDmaBufImage};
+use crate::dmabuf::{
+    import_dmabuf_to_vulkan_with_options, DmaBufBufferData, ImportedDmaBufImage,
+};
 
 const OVERLAY_VERT_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/spv/surface_overlay.vert.spv"));
@@ -239,17 +241,6 @@ unsafe fn try_create_host_buffer(
     Ok((buffer, memory))
 }
 
-unsafe fn create_host_buffer(
-    instance: &ash::Instance,
-    phys_dev: vk::PhysicalDevice,
-    device: &ash::Device,
-    size: vk::DeviceSize,
-    usage: vk::BufferUsageFlags,
-) -> (vk::Buffer, vk::DeviceMemory) {
-    try_create_host_buffer(instance, phys_dev, device, size, usage)
-        .expect("create host coherent Vulkan buffer")
-}
-
 unsafe fn try_create_2d_image(
     instance: &ash::Instance,
     phys_dev: vk::PhysicalDevice,
@@ -327,19 +318,6 @@ unsafe fn try_create_2d_image(
         }
     };
     Ok((image, memory, view))
-}
-
-unsafe fn create_2d_image(
-    instance: &ash::Instance,
-    phys_dev: vk::PhysicalDevice,
-    device: &ash::Device,
-    width: u32,
-    height: u32,
-    format: vk::Format,
-    usage: vk::ImageUsageFlags,
-) -> (vk::Image, vk::DeviceMemory, vk::ImageView) {
-    try_create_2d_image(instance, phys_dev, device, width, height, format, usage)
-        .expect("create 2D Vulkan image")
 }
 
 /// 生成高动态光学环境光场（专为液态玻璃边缘曲率折射调校）
@@ -546,7 +524,7 @@ struct SurfaceOverlayPipeline {
 
 impl SurfaceOverlayPipeline {
     #[allow(clippy::too_many_arguments)]
-    unsafe fn new_with_blend(
+    unsafe fn try_new_with_blend(
         instance: &ash::Instance,
         phys_dev: vk::PhysicalDevice,
         device: ash::Device,
@@ -556,14 +534,95 @@ impl SurfaceOverlayPipeline {
         blend_enable: bool,
         staging_slots: usize,
         pipeline_cache: vk::PipelineCache,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        struct OverlayInitCleanup {
+            device: ash::Device,
+            surface_image: Option<vk::Image>,
+            surface_memory: Option<vk::DeviceMemory>,
+            surface_view: Option<vk::ImageView>,
+            staging_buffer: Option<vk::Buffer>,
+            staging_memory: Option<vk::DeviceMemory>,
+            staging_mapped: bool,
+            sampler: Option<vk::Sampler>,
+            descriptor_set_layout: Option<vk::DescriptorSetLayout>,
+            descriptor_pool: Option<vk::DescriptorPool>,
+            pipeline_layout: Option<vk::PipelineLayout>,
+            vert_module: Option<vk::ShaderModule>,
+            frag_module: Option<vk::ShaderModule>,
+            pipeline: Option<vk::Pipeline>,
+        }
+        impl Drop for OverlayInitCleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(p) = self.pipeline {
+                        self.device.destroy_pipeline(p, None);
+                    }
+                    if let Some(m) = self.frag_module {
+                        self.device.destroy_shader_module(m, None);
+                    }
+                    if let Some(m) = self.vert_module {
+                        self.device.destroy_shader_module(m, None);
+                    }
+                    if let Some(pl) = self.pipeline_layout {
+                        self.device.destroy_pipeline_layout(pl, None);
+                    }
+                    if let Some(dp) = self.descriptor_pool {
+                        self.device.destroy_descriptor_pool(dp, None);
+                    }
+                    if let Some(dsl) = self.descriptor_set_layout {
+                        self.device.destroy_descriptor_set_layout(dsl, None);
+                    }
+                    if let Some(s) = self.sampler {
+                        self.device.destroy_sampler(s, None);
+                    }
+                    if let Some(mem) = self.staging_memory {
+                        if self.staging_mapped {
+                            self.device.unmap_memory(mem);
+                        }
+                        if let Some(buf) = self.staging_buffer {
+                            self.device.destroy_buffer(buf, None);
+                        }
+                        self.device.free_memory(mem, None);
+                    } else if let Some(buf) = self.staging_buffer {
+                        self.device.destroy_buffer(buf, None);
+                    }
+                    if let Some(v) = self.surface_view {
+                        self.device.destroy_image_view(v, None);
+                    }
+                    if let Some(img) = self.surface_image {
+                        self.device.destroy_image(img, None);
+                    }
+                    if let Some(mem) = self.surface_memory {
+                        self.device.free_memory(mem, None);
+                    }
+                }
+            }
+        }
+
         let staging_slots = staging_slots.clamp(1, 3);
+        let mut cleanup = OverlayInitCleanup {
+            device: device.clone(),
+            surface_image: None,
+            surface_memory: None,
+            surface_view: None,
+            staging_buffer: None,
+            staging_memory: None,
+            staging_mapped: false,
+            sampler: None,
+            descriptor_set_layout: None,
+            descriptor_pool: None,
+            pipeline_layout: None,
+            vert_module: None,
+            frag_module: None,
+            pipeline: None,
+        };
+
         let mut img_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         if !blend_enable {
             // backdrop_blit 既支持 TRANSFER_SRC（软渲快速拷贝 & Blit 至 Mip 0），也支持 COLOR_ATTACHMENT（GPU 直绘零拷贝 underlay_dmabuf）
             img_usage |= vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT;
         }
-        let (surface_image, surface_memory, surface_view) = create_2d_image(
+        let (surface_image, surface_memory, surface_view) = try_create_2d_image(
             instance,
             phys_dev,
             &device,
@@ -571,21 +630,38 @@ impl SurfaceOverlayPipeline {
             height,
             vk::Format::B8G8R8A8_UNORM,
             img_usage,
-        );
+        )
+        .map_err(|e| format!("create overlay 2D image ({width}x{height}): {e:?}"))?;
+        cleanup.surface_image = Some(surface_image);
+        cleanup.surface_memory = Some(surface_memory);
+        cleanup.surface_view = Some(surface_view);
 
-        let frame_bytes = (width as vk::DeviceSize) * (height as vk::DeviceSize) * 4;
-        let stage_size = frame_bytes * staging_slots as vk::DeviceSize;
-        let (staging_buffer, staging_memory) = create_host_buffer(
+        let frame_bytes = (width as vk::DeviceSize)
+            .checked_mul(height as vk::DeviceSize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| format!("overlay frame byte size overflow ({width}x{height})"))?;
+        let stage_size = frame_bytes
+            .checked_mul(staging_slots as vk::DeviceSize)
+            .ok_or_else(|| format!("overlay staging size overflow ({width}x{height})"))?;
+        let stage_size_usize = usize::try_from(stage_size)
+            .map_err(|_| format!("overlay staging size exceeds usize ({stage_size})"))?;
+        let (staging_buffer, staging_memory) = try_create_host_buffer(
             instance,
             phys_dev,
             &device,
             stage_size,
             vk::BufferUsageFlags::TRANSFER_SRC,
-        );
+        )
+        .map_err(|e| format!("create overlay staging buffer ({stage_size} bytes): {e:?}"))?;
+        cleanup.staging_buffer = Some(staging_buffer);
+        cleanup.staging_memory = Some(staging_memory);
+
         let staging_ptr = device
             .map_memory(staging_memory, 0, stage_size, vk::MemoryMapFlags::empty())
-            .expect("map overlay staging") as *mut u8;
-        std::ptr::write_bytes(staging_ptr, 0, stage_size as usize);
+            .map_err(|e| format!("map overlay staging memory: {e:?}"))?
+            as *mut u8;
+        cleanup.staging_mapped = true;
+        std::ptr::write_bytes(staging_ptr, 0, stage_size_usize);
 
         let sampler = device
             .create_sampler(
@@ -596,7 +672,8 @@ impl SurfaceOverlayPipeline {
                     .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE),
                 None,
             )
-            .expect("overlay sampler");
+            .map_err(|e| format!("create overlay sampler: {e:?}"))?;
+        cleanup.sampler = Some(sampler);
 
         let bindings = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
@@ -608,7 +685,8 @@ impl SurfaceOverlayPipeline {
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
             )
-            .expect("overlay dsl");
+            .map_err(|e| format!("create overlay descriptor set layout: {e:?}"))?;
+        cleanup.descriptor_set_layout = Some(descriptor_set_layout);
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -621,7 +699,8 @@ impl SurfaceOverlayPipeline {
                     .max_sets(staging_slots as u32),
                 None,
             )
-            .expect("overlay pool");
+            .map_err(|e| format!("create overlay descriptor pool: {e:?}"))?;
+        cleanup.descriptor_pool = Some(descriptor_pool);
 
         let layouts = vec![descriptor_set_layout; staging_slots];
         let descriptor_sets = device
@@ -630,7 +709,7 @@ impl SurfaceOverlayPipeline {
                     .descriptor_pool(descriptor_pool)
                     .set_layouts(&layouts),
             )
-            .expect("overlay ds");
+            .map_err(|e| format!("allocate overlay descriptor sets: {e:?}"))?;
 
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(sampler)
@@ -658,16 +737,21 @@ impl SurfaceOverlayPipeline {
                     .push_constant_ranges(&push_range),
                 None,
             )
-            .expect("overlay pipeline layout");
+            .map_err(|e| format!("create overlay pipeline layout: {e:?}"))?;
+        cleanup.pipeline_layout = Some(pipeline_layout);
 
-        let vert_words = bytes_to_spv_words(OVERLAY_VERT_SPV_BYTES).expect("overlay vert spv");
-        let frag_words = bytes_to_spv_words(OVERLAY_FRAG_SPV_BYTES).expect("overlay frag spv");
+        let vert_words = bytes_to_spv_words(OVERLAY_VERT_SPV_BYTES)
+            .map_err(|e| format!("decode overlay vertex SPIR-V: {e}"))?;
+        let frag_words = bytes_to_spv_words(OVERLAY_FRAG_SPV_BYTES)
+            .map_err(|e| format!("decode overlay fragment SPIR-V: {e}"))?;
         let vert_module = device
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vert_words), None)
-            .expect("overlay vert module");
+            .map_err(|e| format!("create overlay vertex shader module: {e:?}"))?;
+        cleanup.vert_module = Some(vert_module);
         let frag_module = device
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&frag_words), None)
-            .expect("overlay frag module");
+            .map_err(|e| format!("create overlay fragment shader module: {e:?}"))?;
+        cleanup.frag_module = Some(frag_module);
 
         let entry = c"main";
         let stages = [
@@ -725,11 +809,17 @@ impl SurfaceOverlayPipeline {
             .dynamic_state(&dynamic_state)
             .layout(pipeline_layout);
 
-        let pipeline = device
+        let pipelines = device
             .create_graphics_pipelines(pipeline_cache, &[gp_info], None)
-            .expect("overlay graphics pipeline")[0];
+            .map_err(|(_, e)| format!("create overlay graphics pipeline: {e:?}"))?;
+        let pipeline = pipelines
+            .into_iter()
+            .next()
+            .ok_or_else(|| "overlay graphics pipeline creation returned empty list".to_string())?;
+        cleanup.pipeline = Some(pipeline);
 
-        Self {
+        std::mem::forget(cleanup);
+        Ok(Self {
             device,
             descriptor_set_layout,
             descriptor_pool,
@@ -746,7 +836,7 @@ impl SurfaceOverlayPipeline {
             staging_buffer,
             staging_memory,
             staging_ptr,
-            staging_size: stage_size as usize,
+            staging_size: stage_size_usize,
             staging_slots,
             width,
             height,
@@ -759,7 +849,7 @@ impl SurfaceOverlayPipeline {
             slot_using_external: vec![false; staging_slots],
             cached_dmabuf_seq: 0,
             cached_dmabuf: None,
-        }
+        })
     }
 
     unsafe fn update_slot_descriptor_view(&self, slot: usize, view: vk::ImageView) {
@@ -898,11 +988,22 @@ impl SurfaceOverlayPipeline {
 
     /// 两阶段缩放阶段二（不可失败原子提交）：将预构建资源换入 `self` 并销毁旧句柄。
     unsafe fn commit_resize_backing(&mut self, mut staged: StagedOverlayBacking) {
-        let new_image = staged.surface_image.take().expect("staged overlay image");
-        let new_memory = staged.surface_memory.take().expect("staged overlay memory");
-        let new_view = staged.surface_view.take().expect("staged overlay view");
-        let new_stage_buf = staged.staging_buffer.take().expect("staged overlay buf");
-        let new_stage_mem = staged.staging_memory.take().expect("staged overlay mem");
+        let (
+            Some(new_image),
+            Some(new_memory),
+            Some(new_view),
+            Some(new_stage_buf),
+            Some(new_stage_mem),
+        ) = (
+            staged.surface_image.take(),
+            staged.surface_memory.take(),
+            staged.surface_view.take(),
+            staged.staging_buffer.take(),
+            staged.staging_memory.take(),
+        )
+        else {
+            return;
+        };
         let new_stage_ptr = staged.staging_ptr;
         let stage_size_usize = staged.staging_size;
         let new_w = staged.width;
@@ -1194,8 +1295,16 @@ impl SurfaceOverlayPipeline {
             )
         };
 
+        let (src_access, src_stage) = if old_layout == vk::ImageLayout::UNDEFINED {
+            (vk::AccessFlags::empty(), vk::PipelineStageFlags::TOP_OF_PIPE)
+        } else {
+            (
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            )
+        };
         let to_dst = [vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_access_mask(src_access)
             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .old_layout(old_layout)
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -1209,7 +1318,7 @@ impl SurfaceOverlayPipeline {
             })];
         self.device.cmd_pipeline_barrier(
             cmd,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            src_stage,
             vk::PipelineStageFlags::TRANSFER,
             vk::DependencyFlags::empty(),
             &[],
@@ -1361,6 +1470,9 @@ pub struct VulkanGlassEngine {
     pub height: u32,
     pub max_image_dim_2d: u32,
     pub color_format: vk::Format,
+    /// F-03：默认严格拒绝非内核 DMA-BUF FD；仅在显式测试/开发开关（`LIQUID_GLASS_ALLOW_SW_OPAQUE_FD=1` 或测试配置）
+    /// 且确认物理设备为软件 CPU 光栅化器时允许 `OPAQUE_FD` 回退
+    pub allow_sw_opaque_fd: bool,
 
     pipeline_cache: std::mem::ManuallyDrop<VulkanPipelineCache>,
     mip_pyramid: std::mem::ManuallyDrop<BackdropMipPyramid>,
@@ -1372,6 +1484,8 @@ pub struct VulkanGlassEngine {
     wave_renderer: std::mem::ManuallyDrop<WaveSweepRenderer>,
     /// 记录各帧槽位当前绑定到 `glass_renderer` binding=3 的 `VkImageView` 原始句柄（0=未绑定自定义夹层），避免稳态帧重复 `vkUpdateDescriptorSets`
     inner_bound_view_raw: Vec<u64>,
+    /// 记录各帧槽位当前绑定到 `wave_renderer` binding=1 的旧帧快照 `VkImageView` 原始句柄（0=回退到 mip_pyramid），消除首帧 `device_wait_idle`
+    prev_frame_bound_view_raw: Vec<u64>,
 
     base_bgra8: Vec<u8>,
     composited_bgra8: Vec<u8>,
@@ -1409,14 +1523,14 @@ struct PrevFrameSnapshot {
 }
 
 impl VulkanGlassEngine {
-    /// 创建 Vulkan 1.3 Entry 与 Instance（供交互式窗口先创建 `VkSurfaceKHR` 并查询真实 Swapchain 格式，再构建匹配格式的管线）
+    /// 创建 Vulkan 1.3 Entry 与 Instance（可恢复错误返回，供交互式窗口先创建 `VkSurfaceKHR` 并查询真实 Swapchain 格式）
     ///
     /// # Safety
     /// `extra_instance_exts` 中的每个 C 字符串指针在创建 Vulkan Instance 期间必须有效且以 `\0` 结尾。
-    pub unsafe fn create_vulkan_instance(
+    pub unsafe fn try_create_vulkan_instance(
         extra_instance_exts: &[*const std::ffi::c_char],
-    ) -> (ash::Entry, ash::Instance) {
-        let entry = ash::Entry::load().expect("load libvulkan.so.1");
+    ) -> Result<(ash::Entry, ash::Instance), String> {
+        let entry = ash::Entry::load().map_err(|e| format!("load libvulkan.so.1: {e}"))?;
         let app_name = c"LiquidGlassKit-Compositor";
         let app_info = vk::ApplicationInfo::default()
             .application_name(app_name)
@@ -1426,20 +1540,20 @@ impl VulkanGlassEngine {
             .enabled_extension_names(extra_instance_exts);
         let instance = entry
             .create_instance(&inst_info, None)
-            .expect("create Vulkan 1.3 instance");
-        (entry, instance)
+            .map_err(|e| format!("create Vulkan 1.3 instance: {e:?}"))?;
+        Ok((entry, instance))
     }
 
-    /// 枚举并选择支持 Vulkan 1.3 Graphics+Compute 的物理设备及队列族索引。
+    /// 枚举并选择支持 Vulkan 1.3 Graphics+Compute 的物理设备及队列族索引（可恢复错误返回）。
     ///
     /// # Safety
     /// `instance` 必须为有效 Vulkan 1.3 实例。
-    pub unsafe fn pick_vulkan_13_physical_device(
+    pub unsafe fn try_pick_vulkan_13_physical_device(
         instance: &ash::Instance,
-    ) -> (vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties) {
+    ) -> Result<(vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties), String> {
         let phys_devices = instance
             .enumerate_physical_devices()
-            .expect("enumerate_physical_devices");
+            .map_err(|e| format!("enumerate_physical_devices: {e:?}"))?;
         phys_devices
             .into_iter()
             .find_map(|pd| {
@@ -1454,13 +1568,14 @@ impl VulkanGlassEngine {
                 })?;
                 Some((pd, q_idx as u32, props))
             })
-            .expect("Vulkan 1.3 Graphics+Compute device required")
+            .ok_or_else(|| "no Vulkan 1.3 Graphics+Compute physical device available".to_string())
     }
 
-    /// 创建并初始化 Vulkan 1.3 五阶段液态玻璃合成引擎（自动读取环境变量配置）。
+    /// 创建并初始化 Vulkan 1.3 五阶段液态玻璃合成引擎（仅测试便捷封装）。
     ///
     /// # Safety
     /// `extra_instance_exts` 中的每个 C 字符串指针在创建 Vulkan Instance 期间必须有效且以 `\0` 结尾。
+    #[cfg(test)]
     pub unsafe fn new(
         width: u32,
         height: u32,
@@ -1479,10 +1594,11 @@ impl VulkanGlassEngine {
         )
     }
 
-    /// 使用显式 `GlassRuntimeConfig`（ARM64/x86_64/真机/VM/Live 自适应档位）初始化 Vulkan 1.3 合成引擎。
+    /// 使用显式 `GlassRuntimeConfig` 初始化 Vulkan 1.3 合成引擎（仅测试便捷封装）。
     ///
     /// # Safety
     /// `extra_instance_exts` 中的每个 C 字符串指针在创建 Vulkan Instance 期间必须有效且以 `\0` 结尾。
+    #[cfg(test)]
     pub unsafe fn new_with_config(
         width: u32,
         height: u32,
@@ -1491,11 +1607,41 @@ impl VulkanGlassEngine {
         enable_swapchain_ext: bool,
         runtime_cfg: &GlassRuntimeConfig,
     ) -> Self {
-        let (entry, instance) = Self::create_vulkan_instance(extra_instance_exts);
-        let (phys_dev, queue_family_idx, props) = Self::pick_vulkan_13_physical_device(&instance);
-        Self::new_with_instance_and_format(
+        Self::try_new_with_config(
+            width,
+            height,
+            atmosphere,
+            extra_instance_exts,
+            enable_swapchain_ext,
+            runtime_cfg,
+        )
+        .expect("VulkanGlassEngine::try_new_with_config")
+    }
+
+    /// 使用显式 `GlassRuntimeConfig` 可恢复地初始化 Vulkan 1.3 合成引擎（失败时零泄漏并自动销毁 Instance）。
+    ///
+    /// # Safety
+    /// `extra_instance_exts` 中的每个 C 字符串指针在创建 Vulkan Instance 期间必须有效且以 `\0` 结尾。
+    pub unsafe fn try_new_with_config(
+        width: u32,
+        height: u32,
+        atmosphere: Atmosphere,
+        extra_instance_exts: &[*const std::ffi::c_char],
+        enable_swapchain_ext: bool,
+        runtime_cfg: &GlassRuntimeConfig,
+    ) -> Result<Self, String> {
+        let (entry, instance) = Self::try_create_vulkan_instance(extra_instance_exts)?;
+        let (phys_dev, queue_family_idx, props) =
+            match Self::try_pick_vulkan_13_physical_device(&instance) {
+                Ok(picked) => picked,
+                Err(err) => {
+                    instance.destroy_instance(None);
+                    return Err(err);
+                }
+            };
+        match Self::try_new_with_instance_and_format(
             entry,
-            instance,
+            instance.clone(),
             phys_dev,
             queue_family_idx,
             props,
@@ -1505,16 +1651,23 @@ impl VulkanGlassEngine {
             enable_swapchain_ext,
             vk::Format::B8G8R8A8_UNORM,
             runtime_cfg,
-        )
+        ) {
+            Ok(engine) => Ok(engine),
+            Err(err) => {
+                instance.destroy_instance(None);
+                Err(err)
+            }
+        }
     }
 
-    /// 使用预先选定的 `Instance`、`PhysicalDevice` 与 `VkSurfaceKHR` 支持的真实 `color_format` 初始化五阶段管线，
-    /// 保证 Dynamic Rendering 管线色彩格式与 Swapchain 100% 一致。
+    /// 使用预先选定的 `Instance`、`PhysicalDevice` 与 `VkSurfaceKHR` 支持的真实 `color_format` 可恢复地初始化五阶段管线，
+    /// 保证 Dynamic Rendering 管线色彩格式与 Swapchain 100% 一致；失败时自动释放已创建的全部 Device 级资源
+    /// （不销毁 `instance`，由调用方在销毁 `VkSurfaceKHR` 后统一释放 `instance`）。
     ///
     /// # Safety
     /// `entry`、`instance`、`phys_dev` 与 `queue_family_idx` 必须配套且有效。
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn new_with_instance_and_format(
+    pub unsafe fn try_new_with_instance_and_format(
         entry: ash::Entry,
         instance: ash::Instance,
         phys_dev: vk::PhysicalDevice,
@@ -1526,8 +1679,105 @@ impl VulkanGlassEngine {
         enable_swapchain_ext: bool,
         color_format: vk::Format,
         runtime_cfg: &GlassRuntimeConfig,
-    ) -> Self {
-        let shaders = builtin_shaders().expect("smithay-liquid-glass SPIR-V must be compiled");
+    ) -> Result<Self, String> {
+        struct EngineInitCleanup {
+            device: Option<ash::Device>,
+            pipeline_cache: Option<VulkanPipelineCache>,
+            mip_pyramid: Option<BackdropMipPyramid>,
+            glass_renderer: Option<LiquidGlassRenderer>,
+            backdrop_blit: Option<SurfaceOverlayPipeline>,
+            underlay_dmabuf_pipe: Option<SurfaceOverlayPipeline>,
+            inner_content: Option<SurfaceOverlayPipeline>,
+            overlay: Option<SurfaceOverlayPipeline>,
+            wave_renderer: Option<WaveSweepRenderer>,
+            mip_stage_buf: Option<vk::Buffer>,
+            mip_stage_mem: Option<vk::DeviceMemory>,
+            mip_stage_mapped: bool,
+            offscreen_view: Option<vk::ImageView>,
+            offscreen_image: Option<vk::Image>,
+            offscreen_mem: Option<vk::DeviceMemory>,
+            readback_buf: Option<vk::Buffer>,
+            readback_mem: Option<vk::DeviceMemory>,
+            cmd_pool: Option<vk::CommandPool>,
+            fence: Option<vk::Fence>,
+        }
+        impl Drop for EngineInitCleanup {
+            fn drop(&mut self) {
+                if let Some(ref dev) = self.device {
+                    unsafe {
+                        let _ = dev.device_wait_idle();
+                        if let Some(f) = self.fence.take() {
+                            dev.destroy_fence(f, None);
+                        }
+                        if let Some(cp) = self.cmd_pool.take() {
+                            dev.destroy_command_pool(cp, None);
+                        }
+                        if let Some(b) = self.readback_buf.take() {
+                            dev.destroy_buffer(b, None);
+                        }
+                        if let Some(m) = self.readback_mem.take() {
+                            dev.free_memory(m, None);
+                        }
+                        if let Some(v) = self.offscreen_view.take() {
+                            dev.destroy_image_view(v, None);
+                        }
+                        if let Some(img) = self.offscreen_image.take() {
+                            dev.destroy_image(img, None);
+                        }
+                        if let Some(m) = self.offscreen_mem.take() {
+                            dev.free_memory(m, None);
+                        }
+                        if let Some(m) = self.mip_stage_mem.take() {
+                            if self.mip_stage_mapped {
+                                dev.unmap_memory(m);
+                            }
+                            if let Some(b) = self.mip_stage_buf.take() {
+                                dev.destroy_buffer(b, None);
+                            }
+                            dev.free_memory(m, None);
+                        } else if let Some(b) = self.mip_stage_buf.take() {
+                            dev.destroy_buffer(b, None);
+                        }
+                        drop(self.wave_renderer.take());
+                        drop(self.overlay.take());
+                        drop(self.inner_content.take());
+                        drop(self.underlay_dmabuf_pipe.take());
+                        drop(self.backdrop_blit.take());
+                        drop(self.glass_renderer.take());
+                        drop(self.mip_pyramid.take());
+                        drop(self.pipeline_cache.take());
+                        dev.destroy_device(None);
+                    }
+                }
+            }
+        }
+
+        let mut cleanup = EngineInitCleanup {
+            device: None,
+            pipeline_cache: None,
+            mip_pyramid: None,
+            glass_renderer: None,
+            backdrop_blit: None,
+            underlay_dmabuf_pipe: None,
+            inner_content: None,
+            overlay: None,
+            wave_renderer: None,
+            mip_stage_buf: None,
+            mip_stage_mem: None,
+            mip_stage_mapped: false,
+            offscreen_view: None,
+            offscreen_image: None,
+            offscreen_mem: None,
+            readback_buf: None,
+            readback_mem: None,
+            cmd_pool: None,
+            fence: None,
+        };
+
+        let width = width.max(1);
+        let height = height.max(1);
+        let shaders = builtin_shaders()
+            .ok_or_else(|| "smithay-liquid-glass builtin SPIR-V shaders unavailable".to_string())?;
 
         // 探测设备级 DMA-BUF 与 DRM Format Modifier 支持，完成跨平台硬件自适配
         let avail_exts = instance
@@ -1578,7 +1828,8 @@ impl VulkanGlassEngine {
             .push_next(&mut vk13);
         let device = instance
             .create_device(phys_dev, &dev_info, None)
-            .expect("create Vulkan 1.3 device");
+            .map_err(|e| format!("create Vulkan 1.3 device: {e:?}"))?;
+        cleanup.device = Some(device.clone());
         let queue = device.get_device_queue(queue_family_idx, 0);
 
         // 加载跨架构/多 GPU 隔离持久化 VkPipelineCache（Live 只读环境自动降级至 tmpfs/内存）
@@ -1587,8 +1838,10 @@ impl VulkanGlassEngine {
             device.clone(),
             resolved_cfg.pipeline_cache_file.clone(),
         )
-        .expect("create VkPipelineCache");
+        .map_err(|e| format!("create VkPipelineCache: {e:?}"))?;
         let pipeline_cache_loaded_bytes = pipeline_cache.loaded_bytes;
+        let cache_handle = pipeline_cache.handle;
+        cleanup.pipeline_cache = Some(pipeline_cache);
 
         // MipScale::Half 时将 Mip 0 降为 1/2 宽高（4x 更少上传字节 + 4x 更少 13-Tap Compute 计算），
         // 并同步向 Glass/Wave 着色器注入 lod_bias = -1.0 以保持物理模糊半径 100% 一致！
@@ -1606,9 +1859,10 @@ impl VulkanGlassEngine {
             mip_h,
             mip_levels,
             &shaders.downsample_13tap_comp,
-            pipeline_cache.handle,
+            cache_handle,
         )
-        .expect("BackdropMipPyramid");
+        .map_err(|e| format!("create BackdropMipPyramid: {e}"))?;
+        cleanup.mip_pyramid = Some(mip_pyramid);
 
         // 多帧并发时为每帧槽位预留独立 SSBO 切片（MAX_GLASS_INSTANCES * frames_in_flight）
         let total_ssbo_instances = MAX_GLASS_INSTANCES * staging_slots;
@@ -1621,18 +1875,22 @@ impl VulkanGlassEngine {
                 max_instances: total_ssbo_instances,
                 descriptor_slots: staging_slots,
             },
-            &mip_pyramid,
+            cleanup
+                .mip_pyramid
+                .as_ref()
+                .ok_or_else(|| "internal error: missing mip_pyramid".to_string())?,
             &shaders.liquid_glass_vert,
             &shaders.liquid_glass_frag,
-            pipeline_cache.handle,
+            cache_handle,
         )
-        .expect("LiquidGlassRenderer");
+        .map_err(|e| format!("create LiquidGlassRenderer: {e}"))?;
         glass_renderer.set_mip_lod_bias(mip_lod_bias);
         glass_renderer.set_sharp_bicubic(resolved_cfg.use_sharp_bicubic);
+        cleanup.glass_renderer = Some(glass_renderer);
 
         // Pass 1 不透明 VRAM 背景直绘管线：配合 Dynamic Rendering LOAD_OP_DONT_CARE，
         // 静态背景帧 0 字节经 PCIe 复制，ARM TBDR 零 Tile-DRAM 加载开销！
-        let backdrop_blit = SurfaceOverlayPipeline::new_with_blend(
+        let backdrop_blit = SurfaceOverlayPipeline::try_new_with_blend(
             &instance,
             phys_dev,
             device.clone(),
@@ -1641,14 +1899,17 @@ impl VulkanGlassEngine {
             height,
             false,
             staging_slots,
-            pipeline_cache.handle,
-        );
+            cache_handle,
+        )?;
         // 绑定原生全分辨率背景纹理供 Half-Mip 模式下清澈透镜（Tabs/Badge/DateReel/Checkbox）无损锐利折射采样
-        glass_renderer.bind_sharp_backdrop(backdrop_blit.sampler, backdrop_blit.surface_view);
+        if let Some(ref gr) = cleanup.glass_renderer {
+            gr.bind_sharp_backdrop(backdrop_blit.sampler, backdrop_blit.surface_view);
+        }
+        cleanup.backdrop_blit = Some(backdrop_blit);
 
         // 零拷贝 Underlay DMA-BUF 合成管线：渲染目标为 backdrop_blit.surface_view（固定 B8G8R8A8_UNORM），
         // 在 GPU 侧直接将透明 underlay_dmabuf 混合进背景后再硬件 Blit 至 Mip 0，全程零 CPU 回读！
-        let underlay_dmabuf_pipe = SurfaceOverlayPipeline::new_with_blend(
+        let underlay_dmabuf_pipe = SurfaceOverlayPipeline::try_new_with_blend(
             &instance,
             phys_dev,
             device.clone(),
@@ -1657,11 +1918,12 @@ impl VulkanGlassEngine {
             height,
             true,
             staging_slots,
-            pipeline_cache.handle,
-        );
+            cache_handle,
+        )?;
+        cleanup.underlay_dmabuf_pipe = Some(underlay_dmabuf_pipe);
 
         // 玻璃夹层清晰内嵌图标纹理载体（z_glass_shell_v1 v4 uInnerContent，仅由 liquid_glass.frag 深度采样，不进模糊金字塔）
-        let inner_content = SurfaceOverlayPipeline::new_with_blend(
+        let inner_content = SurfaceOverlayPipeline::try_new_with_blend(
             &instance,
             phys_dev,
             device.clone(),
@@ -1670,10 +1932,11 @@ impl VulkanGlassEngine {
             height,
             true,
             staging_slots,
-            pipeline_cache.handle,
-        );
+            cache_handle,
+        )?;
+        cleanup.inner_content = Some(inner_content);
 
-        let overlay = SurfaceOverlayPipeline::new_with_blend(
+        let overlay = SurfaceOverlayPipeline::try_new_with_blend(
             &instance,
             phys_dev,
             device.clone(),
@@ -1682,39 +1945,60 @@ impl VulkanGlassEngine {
             height,
             true,
             staging_slots,
-            pipeline_cache.handle,
-        );
+            cache_handle,
+        )?;
+        cleanup.overlay = Some(overlay);
 
-        let mut wave_renderer = WaveSweepRenderer::new_with_particles_and_cache(
+        // F-08：为 WaveSweepRenderer 分配每帧独立槽位描述符集，消除首次绑定旧帧快照时的 device_wait_idle 停顿
+        let mut wave_renderer = WaveSweepRenderer::new_with_slots_and_cache(
             device.clone(),
             color_format,
-            &mip_pyramid,
+            cleanup
+                .mip_pyramid
+                .as_ref()
+                .ok_or_else(|| "internal error: missing mip_pyramid".to_string())?,
             &shaders.wave_sweep_vert,
             &shaders.wave_sweep_frag,
             Some((&shaders.wave_particles_vert, &shaders.wave_particles_frag)),
-            pipeline_cache.handle,
+            staging_slots,
+            cache_handle,
         )
-        .expect("WaveSweepRenderer");
+        .map_err(|e| format!("create WaveSweepRenderer: {e}"))?;
         wave_renderer.set_mip_lod_bias(mip_lod_bias);
+        cleanup.wave_renderer = Some(wave_renderer);
 
         let pipeline_build_ms = t_pipe.elapsed().as_secs_f64() * 1000.0;
-        let pipeline_cache_saved_bytes = pipeline_cache.save();
+        let pipeline_cache_saved_bytes = cleanup
+            .pipeline_cache
+            .as_ref()
+            .map_or(0, |pc| pc.save());
 
-        let mip_frame_bytes = (mip_w as vk::DeviceSize) * (mip_h as vk::DeviceSize) * 8;
-        let mip_stage_bytes = mip_frame_bytes * staging_slots as vk::DeviceSize;
-        let mip_stage_u16_len = (mip_stage_bytes / 2) as usize;
-        let (mip_stage_buf, mip_stage_mem) = create_host_buffer(
+        let mip_frame_bytes = (mip_w as vk::DeviceSize)
+            .checked_mul(mip_h as vk::DeviceSize)
+            .and_then(|px| px.checked_mul(8))
+            .ok_or_else(|| format!("mip staging frame size overflow ({mip_w}x{mip_h})"))?;
+        let mip_stage_bytes = mip_frame_bytes
+            .checked_mul(staging_slots as vk::DeviceSize)
+            .ok_or_else(|| format!("mip staging total size overflow ({mip_w}x{mip_h})"))?;
+        let mip_stage_u16_len = usize::try_from(mip_stage_bytes / 2)
+            .map_err(|_| format!("mip staging u16 count exceeds usize ({mip_stage_bytes})"))?;
+        let (mip_stage_buf, mip_stage_mem) = try_create_host_buffer(
             &instance,
             phys_dev,
             &device,
             mip_stage_bytes,
             vk::BufferUsageFlags::TRANSFER_SRC,
-        );
+        )
+        .map_err(|e| format!("create mip staging buffer ({mip_stage_bytes} bytes): {e:?}"))?;
+        cleanup.mip_stage_buf = Some(mip_stage_buf);
+        cleanup.mip_stage_mem = Some(mip_stage_mem);
         let mip_stage_ptr = device
             .map_memory(mip_stage_mem, 0, mip_stage_bytes, vk::MemoryMapFlags::empty())
-            .expect("persistently map mip stage") as *mut u16;
+            .map_err(|e| format!("persistently map mip staging memory: {e:?}"))?
+            as *mut u16;
+        cleanup.mip_stage_mapped = true;
 
-        let (offscreen_image, offscreen_mem, offscreen_view) = create_2d_image(
+        let (offscreen_image, offscreen_mem, offscreen_view) = try_create_2d_image(
             &instance,
             phys_dev,
             &device,
@@ -1724,14 +2008,26 @@ impl VulkanGlassEngine {
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | vk::ImageUsageFlags::TRANSFER_SRC,
-        );
-        let (readback_buf, readback_mem) = create_host_buffer(
+        )
+        .map_err(|e| format!("create offscreen target image ({width}x{height}): {e:?}"))?;
+        cleanup.offscreen_image = Some(offscreen_image);
+        cleanup.offscreen_mem = Some(offscreen_mem);
+        cleanup.offscreen_view = Some(offscreen_view);
+
+        let readback_bytes = (width as vk::DeviceSize)
+            .checked_mul(height as vk::DeviceSize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| format!("readback buffer size overflow ({width}x{height})"))?;
+        let (readback_buf, readback_mem) = try_create_host_buffer(
             &instance,
             phys_dev,
             &device,
-            (width as vk::DeviceSize) * (height as vk::DeviceSize) * 4,
+            readback_bytes,
             vk::BufferUsageFlags::TRANSFER_DST,
-        );
+        )
+        .map_err(|e| format!("create readback buffer ({readback_bytes} bytes): {e:?}"))?;
+        cleanup.readback_buf = Some(readback_buf);
+        cleanup.readback_mem = Some(readback_mem);
 
         let cmd_pool = device
             .create_command_pool(
@@ -1740,24 +2036,71 @@ impl VulkanGlassEngine {
                     .queue_family_index(queue_family_idx),
                 None,
             )
-            .expect("cmd_pool");
-        let cmd_buf = device
+            .map_err(|e| format!("create engine command pool: {e:?}"))?;
+        cleanup.cmd_pool = Some(cmd_pool);
+        let cmd_bufs = device
             .allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(cmd_pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1),
             )
-            .expect("cmd_buf")[0];
+            .map_err(|e| format!("allocate engine command buffer: {e:?}"))?;
+        let cmd_buf = cmd_bufs
+            .into_iter()
+            .next()
+            .ok_or_else(|| "engine command buffer allocation returned empty list".to_string())?;
         let fence = device
             .create_fence(&vk::FenceCreateInfo::default(), None)
-            .expect("fence");
+            .map_err(|e| format!("create engine fence: {e:?}"))?;
+        cleanup.fence = Some(fence);
+
+        let composited_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| format!("composited CPU buffer size overflow ({width}x{height})"))?;
+        let mut composited_bgra8 = Vec::new();
+        composited_bgra8
+            .try_reserve_exact(composited_len)
+            .map_err(|_| format!("host OOM allocating composited CPU buffer ({composited_len} bytes)"))?;
+        composited_bgra8.resize(composited_len, 0);
+
+        let allow_sw_opaque_fd = std::env::var("LIQUID_GLASS_ALLOW_SW_OPAQUE_FD")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         let max_image_dim_2d = props
             .limits
             .max_image_dimension2_d
             .min(crate::wayland_server::MAX_BUFFER_DIM as u32)
             .max(64);
+
+        let (
+            Some(pipeline_cache),
+            Some(mip_pyramid),
+            Some(glass_renderer),
+            Some(backdrop_blit),
+            Some(underlay_dmabuf_pipe),
+            Some(inner_content),
+            Some(overlay),
+            Some(wave_renderer),
+        ) = (
+            cleanup.pipeline_cache.take(),
+            cleanup.mip_pyramid.take(),
+            cleanup.glass_renderer.take(),
+            cleanup.backdrop_blit.take(),
+            cleanup.underlay_dmabuf_pipe.take(),
+            cleanup.inner_content.take(),
+            cleanup.overlay.take(),
+            cleanup.wave_renderer.take(),
+        )
+        else {
+            return Err("internal error: incomplete engine initialization state".to_string());
+        };
+        cleanup.device = None;
+        cleanup.mip_stage_mapped = false;
+        std::mem::forget(cleanup);
+
         let mut engine = Self {
             entry,
             instance,
@@ -1776,6 +2119,7 @@ impl VulkanGlassEngine {
             height,
             max_image_dim_2d,
             color_format,
+            allow_sw_opaque_fd,
             pipeline_cache: std::mem::ManuallyDrop::new(pipeline_cache),
             mip_pyramid: std::mem::ManuallyDrop::new(mip_pyramid),
             glass_renderer: std::mem::ManuallyDrop::new(glass_renderer),
@@ -1785,8 +2129,9 @@ impl VulkanGlassEngine {
             overlay: std::mem::ManuallyDrop::new(overlay),
             wave_renderer: std::mem::ManuallyDrop::new(wave_renderer),
             inner_bound_view_raw: vec![0; staging_slots],
+            prev_frame_bound_view_raw: vec![0; staging_slots],
             base_bgra8: Vec::new(),
-            composited_bgra8: vec![0u8; (width as usize) * (height as usize) * 4],
+            composited_bgra8,
             u8_to_f16_lut: build_u8_to_f16_lut(),
             uploaded_underlay_seq: 0,
             backdrop_upload_seq: 0,
@@ -1809,11 +2154,11 @@ impl VulkanGlassEngine {
             prev_frame_valid: false,
         };
         engine.update_backdrop(atmosphere, 0.0);
-        engine
+        Ok(engine)
     }
 
     /// 按需懒分配双内容 Theme Turn 旧帧快照（`COLOR_ATTACHMENT | SAMPLED`）；
-    /// 波浪特效默认关闭时永不触发分配（0 字节 VRAM 开销）。
+    /// 波浪特效默认关闭时永不触发分配（0 字节 VRAM 开销），且借助每帧槽位描述符实现零 `device_wait_idle` 懒绑定！
     unsafe fn ensure_prev_frame_snapshot(&mut self) -> Result<(), vk::Result> {
         if self.prev_frame_snapshot.is_some() {
             return Ok(());
@@ -1846,9 +2191,7 @@ impl VulkanGlassEngine {
                 return Err(e);
             }
         };
-        // 首次懒绑定更新 `wave_renderer` 描述符前等待空闲一次，确保多帧并发下零竞态
-        let _ = self.device.device_wait_idle();
-        self.wave_renderer.bind_prev_frame(sampler, view);
+        self.prev_frame_bound_view_raw.fill(0);
         self.prev_frame_snapshot = Some(PrevFrameSnapshot {
             image,
             mem,
@@ -1862,6 +2205,7 @@ impl VulkanGlassEngine {
     /// 销毁旧帧快照并将 `wave_renderer` `binding=1` 安全回退至 `mip_pyramid`（调用前须确保 GPU 空闲）
     unsafe fn destroy_prev_frame_snapshot(&mut self) {
         self.prev_frame_valid = false;
+        self.prev_frame_bound_view_raw.fill(0);
         if let Some(snap) = self.prev_frame_snapshot.take() {
             self.wave_renderer
                 .reset_prev_frame_to_backdrop(&self.mip_pyramid);
@@ -2105,6 +2449,29 @@ impl VulkanGlassEngine {
                 None
             };
 
+        // 校验并取出所有权（放在阶段二不可失败替换之前，零 .unwrap()）
+        let (
+            Some(new_mip_buf),
+            Some(new_mip_mem),
+            Some(new_off_img),
+            Some(new_off_mem),
+            Some(new_off_view),
+            Some(new_rb_buf),
+            Some(new_rb_mem),
+        ) = (
+            staged_bufs.mip_buf.take(),
+            staged_bufs.mip_mem.take(),
+            staged_bufs.off_img.take(),
+            staged_bufs.off_mem.take(),
+            staged_bufs.off_view.take(),
+            staged_bufs.rb_buf.take(),
+            staged_bufs.rb_mem.take(),
+        )
+        else {
+            return Err("internal error: incomplete staged resize buffers".to_string());
+        };
+        staged_bufs.mip_mapped = false;
+
         // ========== 阶段二：不可失败原子提交并释放旧句柄 ==========
         if let Some(sm) = staged_mip {
             self.mip_pyramid.commit_resize(sm);
@@ -2130,16 +2497,6 @@ impl VulkanGlassEngine {
         if let Some(so) = staged_overlay {
             self.overlay.commit_resize_backing(so);
         }
-
-        // 取出所有权，解除 staged_bufs 的清理职责
-        let new_mip_buf = staged_bufs.mip_buf.take().unwrap();
-        let new_mip_mem = staged_bufs.mip_mem.take().unwrap();
-        staged_bufs.mip_mapped = false;
-        let new_off_img = staged_bufs.off_img.take().unwrap();
-        let new_off_mem = staged_bufs.off_mem.take().unwrap();
-        let new_off_view = staged_bufs.off_view.take().unwrap();
-        let new_rb_buf = staged_bufs.rb_buf.take().unwrap();
-        let new_rb_mem = staged_bufs.rb_mem.take().unwrap();
 
         self.resolved_cfg = next_resolved;
         self.glass_renderer.set_mip_lod_bias(mip_lod_bias);
@@ -2864,7 +3221,7 @@ impl VulkanGlassEngine {
                             layer_count: 1,
                         }),
                     vk::ImageMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_READ)
+                        .src_access_mask(vk::AccessFlags::empty())
                         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .old_layout(vk::ImageLayout::UNDEFINED)
                         .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -2994,13 +3351,21 @@ impl VulkanGlassEngine {
 
                 if let Some((mip_rect, mip_slot_byte_offset)) = staged_mip {
                     let is_partial_mip = dirty_rect.is_some() && self.pyramid_initialized;
-                    let mip0_old_layout = if is_partial_mip {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    let (mip0_old_layout, mip0_src_access, mip0_src_stage) = if is_partial_mip {
+                        (
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::AccessFlags::SHADER_READ,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        )
                     } else {
-                        vk::ImageLayout::UNDEFINED
+                        (
+                            vk::ImageLayout::UNDEFINED,
+                            vk::AccessFlags::empty(),
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                        )
                     };
                     let mip0_to_dst = [vk::ImageMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_READ)
+                        .src_access_mask(mip0_src_access)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .old_layout(mip0_old_layout)
                         .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -3014,7 +3379,7 @@ impl VulkanGlassEngine {
                         })];
                     self.device.cmd_pipeline_barrier(
                         cmd,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        mip0_src_stage,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -3351,7 +3716,7 @@ impl VulkanGlassEngine {
                             height: self.height,
                         };
                         let to_color = [vk::ImageMemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::SHADER_READ)
+                            .src_access_mask(vk::AccessFlags::empty())
                             .dst_access_mask(
                                 vk::AccessFlags::COLOR_ATTACHMENT_READ
                                     | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
@@ -3460,6 +3825,17 @@ impl VulkanGlassEngine {
                 }
                 Err(e) => {
                     eprintln!("[VulkanGlassEngine] lazy prev_frame_snapshot allocation skipped: {e:?}");
+                }
+            }
+        }
+        // F-08：按当前帧槽位独立懒绑定旧帧快照至 wave_renderer binding=1（零 device_wait_idle 停顿）
+        if waves_on && sweep.active && self.prev_frame_valid {
+            if let Some(snap) = &self.prev_frame_snapshot {
+                let view_raw = vk::Handle::as_raw(snap.view);
+                if self.prev_frame_bound_view_raw[slot] != view_raw {
+                    self.wave_renderer
+                        .bind_prev_frame_slot(slot, snap.sampler, snap.view);
+                    self.prev_frame_bound_view_raw[slot] = view_raw;
                 }
             }
         }
@@ -3687,8 +4063,13 @@ impl VulkanGlassEngine {
             } else {
                 sweep.with_dissolve_prev(false)
             };
-            self.wave_renderer
-                .record_draw(cmd, coord_w as f32, coord_h as f32, &effective_sweep);
+            self.wave_renderer.record_draw_slot(
+                cmd,
+                slot,
+                coord_w as f32,
+                coord_h as f32,
+                &effective_sweep,
+            );
         }
         self.device.cmd_end_rendering(cmd);
 
@@ -3759,12 +4140,13 @@ impl VulkanGlassEngine {
                 return true;
             }
         }
-        match import_dmabuf_to_vulkan(
+        match import_dmabuf_to_vulkan_with_options(
             &self.instance,
             self.phys_dev,
             &self.device,
             self.hw_caps.has_drm_modifiers,
             dmabuf,
+            self.allow_sw_opaque_fd,
         ) {
             Ok(imported) => {
                 self.overlay.record_bind_external_dmabuf_slot(
@@ -3809,12 +4191,13 @@ impl VulkanGlassEngine {
                 return true;
             }
         }
-        match import_dmabuf_to_vulkan(
+        match import_dmabuf_to_vulkan_with_options(
             &self.instance,
             self.phys_dev,
             &self.device,
             self.hw_caps.has_drm_modifiers,
             dmabuf,
+            self.allow_sw_opaque_fd,
         ) {
             Ok(imported) => {
                 self.underlay_dmabuf_pipe.record_bind_external_dmabuf_slot(
@@ -3865,12 +4248,13 @@ impl VulkanGlassEngine {
                 return true;
             }
         }
-        match import_dmabuf_to_vulkan(
+        match import_dmabuf_to_vulkan_with_options(
             &self.instance,
             self.phys_dev,
             &self.device,
             self.hw_caps.has_drm_modifiers,
             dmabuf,
+            self.allow_sw_opaque_fd,
         ) {
             Ok(imported) => {
                 if self.inner_content.slot_using_external[slot] {
@@ -6294,6 +6678,7 @@ mod tests {
                 &cfg,
             );
             engine.resolved_cfg.use_dmabuf = true;
+            engine.allow_sw_opaque_fd = engine.hw_caps.is_software_or_vm;
 
             let mut inner_bgra = vec![0u8; (w * h * 4) as usize];
             for px in inner_bgra.as_chunks_mut::<4>().0 {
@@ -6394,6 +6779,102 @@ mod tests {
                 "cached_dmabuf must also release external ref so VRAM drops immediately"
             );
             assert_eq!(engine.inner_content.cached_dmabuf_seq, 0);
+        }
+    }
+
+    #[test]
+    fn wave_renderer_allocates_per_slot_descriptors_and_binds_prev_frame_lazily_per_slot() {
+        unsafe {
+            let (w, h) = (160u32, 120u32);
+            let cfg = GlassRuntimeConfig {
+                enable_pipeline_cache: false,
+                frames_in_flight: Some(3),
+                wave_effects_enabled: true,
+                ..Default::default()
+            };
+            let mut engine = VulkanGlassEngine::try_new_with_config(
+                w,
+                h,
+                Atmosphere::GalleryDark,
+                &[],
+                false,
+                &cfg,
+            )
+            .expect("try_new_with_config");
+            assert!(!engine.allow_sw_opaque_fd, "OPAQUE_FD fallback must default to false");
+            assert_eq!(engine.staging_slots, 3);
+            assert_eq!(engine.wave_renderer.descriptor_slot_count(), 3);
+            assert_eq!(engine.prev_frame_bound_view_raw, vec![0, 0, 0]);
+
+            let sweep = SweepWaveParams {
+                active: true,
+                origin_mode: 4 | smithay_liquid_glass::SWEEP_FLAG_CAPTURE_PREV
+                    | smithay_liquid_glass::SWEEP_FLAG_DISSOLVE_PREV,
+                origin_px: [80.0, 60.0],
+                progress: 0.35,
+                lean: 0.0,
+                ..Default::default()
+            };
+
+            // 仅在 slot 0 录制一帧：只应更新 slot 0 的 prev_frame 绑定，不触碰 slot 1/2
+            engine
+                .device
+                .reset_command_buffer(engine.cmd_buf, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            engine
+                .device
+                .begin_command_buffer(
+                    engine.cmd_buf,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .unwrap();
+            engine.record_composite_to_target_slot_with_inner(
+                engine.cmd_buf,
+                0,
+                engine.offscreen_image,
+                engine.offscreen_view,
+                vk::Extent2D {
+                    width: w,
+                    height: h,
+                },
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                &[],
+                1,
+                None,
+                None,
+                None,
+                &[],
+                InnerContentInput::default(),
+                0,
+                None,
+                None,
+                &[],
+                None,
+                &sweep,
+                [80.0, 60.0],
+                0.0,
+            );
+            engine.device.end_command_buffer(engine.cmd_buf).unwrap();
+            engine.device.reset_fences(&[engine.fence]).unwrap();
+            let cmds = [engine.cmd_buf];
+            engine
+                .device
+                .queue_submit(
+                    engine.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&cmds)],
+                    engine.fence,
+                )
+                .unwrap();
+            engine
+                .device
+                .wait_for_fences(&[engine.fence], true, u64::MAX)
+                .unwrap();
+
+            assert!(engine.prev_frame_snapshot.is_some());
+            assert_ne!(engine.prev_frame_bound_view_raw[0], 0);
+            assert_eq!(engine.prev_frame_bound_view_raw[1], 0);
+            assert_eq!(engine.prev_frame_bound_view_raw[2], 0);
         }
     }
 }

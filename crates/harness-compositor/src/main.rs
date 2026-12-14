@@ -1,16 +1,68 @@
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use harness_compositor::dmabuf_interop::run_real_dmabuf_interop_test;
 use harness_compositor::drm_backend::probe_vulkan_drm_readiness;
 use harness_compositor::vulkan_engine::{Atmosphere, InnerContentInput, VulkanGlassEngine};
-use harness_compositor::wayland_server::WaylandCompositorServer;
+use harness_compositor::wayland_server::{validate_socket_name, WaylandCompositorServer};
 use harness_compositor::window_presenter::{run_interactive_window, WindowLaunchConfig};
 use smithay_liquid_glass::{
     DmaBufMode, FontLoadMode, GlassRuntimeConfig, MipScale, PerformanceProfile, PhysicalRect,
     PresentModePreference,
 };
+
+/// 异步信号安全退出标志（SIGINT / SIGTERM 置位后由主循环优雅退出并触发所有 RAII Drop）
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_shutdown_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+}
+
+/// F-05：子进程 RAII 守卫——无论正常返回、错误提前返回还是 Panic 展开，均确保终止并回收子进程，杜绝孤儿/僵尸进程。
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    /// 非阻塞回收已自行退出的子进程，防止守护循环中滞留僵尸进程
+    fn poll_reap(&mut self) {
+        if let Some(ref mut child) = self.0 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                self.0 = None;
+            }
+        }
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
 
 enum RunMode {
     HeadlessFrame(PathBuf),
@@ -40,7 +92,7 @@ fn spawn_wayland_client(
     atmosphere: Atmosphere,
     runtime_cfg: &GlassRuntimeConfig,
     extra_args: &[String],
-) -> Child {
+) -> std::io::Result<Child> {
     let atmo_arg = match atmosphere {
         Atmosphere::Glacier => "glacier",
         Atmosphere::Alabaster => "alabaster",
@@ -81,10 +133,16 @@ fn spawn_wayland_client(
         cmd.arg(a);
     }
     cmd.spawn()
-        .unwrap_or_else(|e| panic!("failed to spawn Wayland client {}: {e}", client_bin.display()))
 }
 
 fn main() {
+    if let Err(err) = run() {
+        eprintln!("[harness-compositor] error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
     let mut mode = RunMode::WaylandDaemon;
     let mut socket_name = String::from("wayland-glass-0");
     let mut runtime_dir = std::env::var("XDG_RUNTIME_DIR")
@@ -110,10 +168,13 @@ fn main() {
     let mut timeout_ms: u64 = 10_000;
 
     let mut args = std::env::args().skip(1);
+    let next_arg = |it: &mut std::iter::Skip<std::env::Args>, flag: &str| -> Result<String, String> {
+        it.next().ok_or_else(|| format!("{flag} requires a value"))
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless-frame" => {
-                let p = args.next().expect("--headless-frame requires <out.png>");
+                let p = next_arg(&mut args, "--headless-frame")?;
                 mode = RunMode::HeadlessFrame(PathBuf::from(p));
             }
             "--bench-gpu" => {
@@ -132,7 +193,7 @@ fn main() {
                 };
             }
             "--bench-png" => {
-                let p = PathBuf::from(args.next().expect("--bench-png requires <out.png>"));
+                let p = PathBuf::from(next_arg(&mut args, "--bench-png")?);
                 let prev_iters = match &mode {
                     RunMode::GpuBench { iters, .. } => *iters,
                     _ => 10,
@@ -156,25 +217,17 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(5)
                     .max(2);
-                let out_dir = PathBuf::from(
-                    args.next()
-                        .expect("--verify-sweep-anim requires <frames> <out_dir>"),
-                );
+                let out_dir = PathBuf::from(next_arg(&mut args, "--verify-sweep-anim <out_dir>")?);
                 mode = RunMode::VerifySweepAnim { frames, out_dir };
             }
             "--test-dmabuf-interop" => {
-                let out_png = PathBuf::from(
-                    args.next()
-                        .expect("--test-dmabuf-interop requires <out.png>"),
-                );
+                let out_png = PathBuf::from(next_arg(&mut args, "--test-dmabuf-interop")?);
                 mode = RunMode::TestDmaBufInterop { out_png };
             }
             "--damage-threshold" => {
-                let th: f32 = args
-                    .next()
-                    .expect("--damage-threshold")
+                let th: f32 = next_arg(&mut args, "--damage-threshold")?
                     .parse()
-                    .expect("f32 0.0..=1.05");
+                    .map_err(|_| "--damage-threshold expects f32 in 0.0..=1.05".to_string())?;
                 runtime_cfg.partial_damage_threshold = Some(th.clamp(0.0, 1.05));
             }
             "--window" => {
@@ -187,71 +240,73 @@ fn main() {
                 mode = RunMode::DrmProbe;
             }
             "--socket" => {
-                socket_name = args.next().expect("--socket requires name");
+                socket_name = next_arg(&mut args, "--socket")?;
             }
             "--runtime-dir" => {
-                runtime_dir = PathBuf::from(args.next().expect("--runtime-dir requires path"));
+                runtime_dir = PathBuf::from(next_arg(&mut args, "--runtime-dir")?);
             }
             "--width" => {
-                explicit_width = Some(args.next().expect("--width").parse().expect("u32 width"));
+                let w: u32 = next_arg(&mut args, "--width")?
+                    .parse()
+                    .map_err(|_| "--width expects u32".to_string())?;
+                explicit_width = Some(w);
             }
             "--height" => {
-                explicit_height = Some(args.next().expect("--height").parse().expect("u32 height"));
+                let h: u32 = next_arg(&mut args, "--height")?
+                    .parse()
+                    .map_err(|_| "--height expects u32".to_string())?;
+                explicit_height = Some(h);
             }
             "--atmosphere" => {
-                atmosphere = Atmosphere::from_str_lossy(&args.next().expect("--atmosphere"));
+                atmosphere = Atmosphere::from_str_lossy(&next_arg(&mut args, "--atmosphere")?);
             }
             "--profile" => {
                 runtime_cfg.profile =
-                    PerformanceProfile::from_str_lossy(&args.next().expect("--profile"));
+                    PerformanceProfile::from_str_lossy(&next_arg(&mut args, "--profile")?);
             }
             "--frames-in-flight" => {
-                let n: usize = args
-                    .next()
-                    .expect("--frames-in-flight")
+                let n: usize = next_arg(&mut args, "--frames-in-flight")?
                     .parse()
-                    .expect("usize 1..=3");
+                    .map_err(|_| "--frames-in-flight expects usize 1..=3".to_string())?;
                 runtime_cfg.frames_in_flight = Some(n.clamp(1, 3));
             }
             "--mip-scale" => {
                 runtime_cfg.mip_scale =
-                    MipScale::from_str_lossy(&args.next().expect("--mip-scale"));
+                    MipScale::from_str_lossy(&next_arg(&mut args, "--mip-scale")?);
             }
             "--present-mode" => {
                 runtime_cfg.present_mode =
-                    PresentModePreference::from_str_lossy(&args.next().expect("--present-mode"));
+                    PresentModePreference::from_str_lossy(&next_arg(&mut args, "--present-mode")?);
             }
             "--dmabuf" => {
                 runtime_cfg.dmabuf_mode =
-                    DmaBufMode::from_str_lossy(&args.next().expect("--dmabuf"));
+                    DmaBufMode::from_str_lossy(&next_arg(&mut args, "--dmabuf")?);
             }
             "--retained-cache" => {
-                let v = args.next().expect("--retained-cache on|off");
+                let v = next_arg(&mut args, "--retained-cache")?;
                 runtime_cfg.retained_layer_cache =
                     !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off");
             }
             "--pipeline-cache" => {
-                let v = args.next().expect("--pipeline-cache on|off");
+                let v = next_arg(&mut args, "--pipeline-cache")?;
                 runtime_cfg.enable_pipeline_cache =
                     !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off");
             }
             "--cache-dir" => {
-                runtime_cfg.cache_dir = Some(PathBuf::from(args.next().expect("--cache-dir")));
+                runtime_cfg.cache_dir = Some(PathBuf::from(next_arg(&mut args, "--cache-dir")?));
             }
             "--text-cache-mb" => {
-                let mb: usize = args
-                    .next()
-                    .expect("--text-cache-mb")
+                let mb: usize = next_arg(&mut args, "--text-cache-mb")?
                     .parse()
-                    .expect("usize MB");
+                    .map_err(|_| "--text-cache-mb expects usize MB".to_string())?;
                 runtime_cfg.text_cache_mb = Some(mb.clamp(4, 256));
             }
             "--font-mode" => {
                 runtime_cfg.font_mode =
-                    FontLoadMode::from_str_lossy(&args.next().expect("--font-mode"));
+                    FontLoadMode::from_str_lossy(&next_arg(&mut args, "--font-mode")?);
             }
             "--sharp-bicubic" => {
-                let v = args.next().expect("--sharp-bicubic auto|on|off");
+                let v = next_arg(&mut args, "--sharp-bicubic")?;
                 runtime_cfg.sharp_bicubic = match v.to_ascii_lowercase().as_str() {
                     "0" | "false" | "off" => Some(false),
                     "1" | "true" | "on" => Some(true),
@@ -259,22 +314,22 @@ fn main() {
                 };
             }
             "--wave-effects" => {
-                let v = args.next().expect("--wave-effects on|off");
+                let v = next_arg(&mut args, "--wave-effects")?;
                 runtime_cfg.wave_effects_enabled = matches!(
                     v.trim().to_ascii_lowercase().as_str(),
                     "1" | "true" | "on" | "yes"
                 );
             }
             "--spawn-client" => {
-                spawn_client_bin = Some(PathBuf::from(
-                    args.next().expect("--spawn-client requires path to binary"),
-                ));
+                spawn_client_bin = Some(PathBuf::from(next_arg(&mut args, "--spawn-client")?));
             }
             "--client-arg" => {
-                client_args.push(args.next().expect("--client-arg requires value"));
+                client_args.push(next_arg(&mut args, "--client-arg")?);
             }
             "--timeout-ms" => {
-                timeout_ms = args.next().expect("--timeout-ms").parse().expect("u64");
+                timeout_ms = next_arg(&mut args, "--timeout-ms")?
+                    .parse()
+                    .map_err(|_| "--timeout-ms expects u64".to_string())?;
             }
             _ => {}
         }
@@ -284,59 +339,46 @@ fn main() {
     let height = explicit_height.unwrap_or(900).clamp(240, 8192);
 
     if let RunMode::DrmProbe = mode {
-        match probe_vulkan_drm_readiness() {
-            Ok(reports) => {
-                println!("=== Liquid Glass Kit · Vulkan 1.3 + DRM/DMA-BUF Probe ===");
-                for r in reports {
-                    println!("Device                    : {} (Vulkan {})", r.device_name, r.api_version);
-                    println!("  Dynamic Rendering (1.3) : {}", r.has_dynamic_rendering);
-                    println!("  VK_KHR_display (DRM直通): {}", r.has_khr_display);
-                    println!("  DRM Format Modifier     : {}", r.has_drm_format_modifier);
-                    println!("  DMA-BUF External Memory : {}", r.has_dmabuf_ext_memory);
-                    println!("  External Memory FD      : {}", r.has_external_memory_fd);
-                }
-            }
-            Err(e) => {
-                eprintln!("Vulkan 探测失败: {e}");
-                std::process::exit(1);
-            }
+        let reports = probe_vulkan_drm_readiness().map_err(|e| format!("Vulkan 探测失败: {e}"))?;
+        println!("=== Liquid Glass Kit · Vulkan 1.3 + DRM/DMA-BUF Probe ===");
+        for r in reports {
+            println!("Device                    : {} (Vulkan {})", r.device_name, r.api_version);
+            println!("  Dynamic Rendering (1.3) : {}", r.has_dynamic_rendering);
+            println!("  VK_KHR_display (DRM直通): {}", r.has_khr_display);
+            println!("  DRM Format Modifier     : {}", r.has_drm_format_modifier);
+            println!("  DMA-BUF External Memory : {}", r.has_dmabuf_ext_memory);
+            println!("  External Memory FD      : {}", r.has_external_memory_fd);
         }
-        return;
+        return Ok(());
     }
 
     if let RunMode::TestDmaBufInterop { out_png } = mode {
-        match run_real_dmabuf_interop_test(width, height, Some(&out_png)) {
-            Ok(rep) => {
-                println!("=== Liquid Glass Kit · Real DMA-BUF Wayland ↔ Vulkan 1.3 Interop Test ===");
-                println!("Vulkan Device             : {}", rep.device_name);
-                println!("Buffer Extent / Stride    : {}x{} (stride={} B)", rep.width, rep.height, rep.stride);
-                println!("zwp_linux_dmabuf_v1 Adv   : ARGB8888+LINEAR={}", rep.advertised_argb_linear);
-                println!("Server Received DMA-BUF   : {} (wl_shm_bytes={})", rep.server_received_dmabuf, rep.server_shm_bytes);
-                println!(
-                    "Vulkan Zero-Copy Import   : {} (export={}, import={}, overlay_draws={})",
-                    rep.vulkan_imported_zero_copy,
-                    rep.export_handle_type,
-                    rep.import_handle_type,
-                    rep.overlay_draw_calls
-                );
-                println!("Presented Quadrants RGBA  : {:?}", rep.quadrant_samples_rgba);
-                println!("Max Channel Error         : {} / 255 (PASS)", rep.max_color_error);
-                println!("Render Time               : {:.2} ms", rep.render_ms);
-                println!("Audit PNG                 : {}", out_png.display());
-            }
-            Err(err) => {
-                eprintln!("REAL DMA-BUF INTEROP TEST FAILED: {err}");
-                std::process::exit(1);
-            }
-        }
-        return;
+        let rep = run_real_dmabuf_interop_test(width, height, Some(&out_png))
+            .map_err(|err| format!("REAL DMA-BUF INTEROP TEST FAILED: {err}"))?;
+        println!("=== Liquid Glass Kit · Real DMA-BUF Wayland ↔ Vulkan 1.3 Interop Test ===");
+        println!("Vulkan Device             : {}", rep.device_name);
+        println!("Buffer Extent / Stride    : {}x{} (stride={} B)", rep.width, rep.height, rep.stride);
+        println!("zwp_linux_dmabuf_v1 Adv   : ARGB8888+LINEAR={}", rep.advertised_argb_linear);
+        println!("Server Received DMA-BUF   : {} (wl_shm_bytes={})", rep.server_received_dmabuf, rep.server_shm_bytes);
+        println!(
+            "Vulkan Zero-Copy Import   : {} (export={}, import={}, overlay_draws={})",
+            rep.vulkan_imported_zero_copy,
+            rep.export_handle_type,
+            rep.import_handle_type,
+            rep.overlay_draw_calls
+        );
+        println!("Presented Quadrants RGBA  : {:?}", rep.quadrant_samples_rgba);
+        println!("Max Channel Error         : {} / 255 (PASS)", rep.max_color_error);
+        println!("Render Time               : {:.2} ms", rep.render_ms);
+        println!("Audit PNG                 : {}", out_png.display());
+        return Ok(());
     }
 
     if let RunMode::VerifySweepAnim { frames, out_dir } = mode {
-        let client_bin = spawn_client_bin
-            .as_ref()
-            .expect("--verify-sweep-anim requires --spawn-client <harness-glass-gallery>");
-        run_e2e_sweep_animation_verification(
+        let client_bin = spawn_client_bin.as_ref().ok_or_else(|| {
+            "--verify-sweep-anim requires --spawn-client <harness-glass-gallery>".to_string()
+        })?;
+        return run_e2e_sweep_animation_verification(
             client_bin,
             &runtime_dir,
             width,
@@ -346,8 +388,11 @@ fn main() {
             &out_dir,
             timeout_ms,
         );
-        return;
     }
+
+    // F-04：在创建目录或监听套接字前先做严格单段文件名与 sun_path 长度校验
+    validate_socket_name(&runtime_dir, &socket_name)
+        .map_err(|e| format!("invalid --socket '{socket_name}': {e}"))?;
 
     let hw_has_dmabuf = |exclude_sw: bool| -> bool {
         probe_vulkan_drm_readiness()
@@ -385,7 +430,7 @@ fn main() {
         height,
         advertise_dmabuf,
     )
-    .expect("start Wayland compositor server");
+    .map_err(|e| format!("start Wayland compositor server: {e}"))?;
 
     if let RunMode::InteractiveWindow = mode {
         let launch_cfg = WindowLaunchConfig {
@@ -394,34 +439,43 @@ fn main() {
             fullscreen,
         };
         let rt_clone = runtime_cfg.clone();
-        let pending_client: Option<Box<dyn FnOnce() -> Child>> = spawn_client_bin.map(|bin| {
-            let rdir = runtime_dir.clone();
-            let sname = socket_name.clone();
-            let cargs = client_args.clone();
-            let spawner: Box<dyn FnOnce() -> Child> = Box::new(move || {
-                spawn_wayland_client(&bin, &rdir, &sname, atmosphere, &rt_clone, &cargs)
+        let pending_client: Option<Box<dyn FnOnce() -> std::io::Result<Child>>> =
+            spawn_client_bin.map(|bin| {
+                let rdir = runtime_dir.clone();
+                let sname = socket_name.clone();
+                let cargs = client_args.clone();
+                let spawner: Box<dyn FnOnce() -> std::io::Result<Child>> = Box::new(move || {
+                    spawn_wayland_client(&bin, &rdir, &sname, atmosphere, &rt_clone, &cargs)
+                });
+                spawner
             });
-            spawner
-        });
-        run_interactive_window(wl_server, launch_cfg, atmosphere, runtime_cfg, pending_client);
-        return;
+        return run_interactive_window(
+            wl_server,
+            launch_cfg,
+            atmosphere,
+            runtime_cfg,
+            pending_client,
+        );
     }
 
-    let child = spawn_client_bin.as_ref().map(|bin| {
-        spawn_wayland_client(
-            bin,
-            &runtime_dir,
-            &socket_name,
-            atmosphere,
-            &runtime_cfg,
-            &client_args,
-        )
-    });
+    let mut child = match spawn_client_bin.as_ref() {
+        Some(bin) => Some(ChildGuard::new(
+            spawn_wayland_client(
+                bin,
+                &runtime_dir,
+                &socket_name,
+                atmosphere,
+                &runtime_cfg,
+                &client_args,
+            )
+            .map_err(|e| format!("failed to spawn Wayland client {}: {e}", bin.display()))?,
+        )),
+        None => None,
+    };
 
     match mode {
         RunMode::InteractiveWindow => unreachable!(),
         RunMode::HeadlessFrame(out_path) => {
-            let mut child = child;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             while wl_server.state.latest_frame.is_none() && Instant::now() < deadline {
                 if let Err(err) = wl_server.poll_once() {
@@ -430,19 +484,20 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(2));
             }
 
-            let frame = wl_server.state.latest_frame.clone().expect(
-                "Timed out waiting for Wayland client to commit wl_surface + z_glass_shell_v1 panels",
-            );
+            let frame = wl_server.state.latest_frame.clone().ok_or_else(|| {
+                "Timed out waiting for Wayland client to commit wl_surface + z_glass_shell_v1 panels"
+                    .to_string()
+            })?;
 
             unsafe {
-                let mut engine = VulkanGlassEngine::new_with_config(
+                let mut engine = VulkanGlassEngine::try_new_with_config(
                     width,
                     height,
                     atmosphere,
                     &[],
                     false,
                     &runtime_cfg,
-                );
+                )?;
                 let underlay_slice = frame.underlay_bgra.as_deref().map(|v| v.as_slice());
                 let overlay_slice = if frame.bgra_pixels.is_empty() {
                     None
@@ -485,7 +540,7 @@ fn main() {
                         Some(&out_path),
                         None,
                     )
-                    .expect("headless offscreen frame render failed");
+                    .map_err(|e| format!("headless offscreen frame render failed: {e}"))?;
 
                 // 第二帧验证：静态背景（含相同 Underlay）不触发 13-Tap Compute 降采样（日常模糊开销 = 0）
                 let stats_static = engine
@@ -509,7 +564,7 @@ fn main() {
                         Some(&out_path),
                         None,
                     )
-                    .expect("headless static offscreen frame render failed");
+                    .map_err(|e| format!("headless static offscreen frame render failed: {e}"))?;
 
                 println!("=== Liquid Glass Kit · Wayland + Vulkan 1.3 End-to-End Verification ===");
                 println!("Wayland Socket      : {}", wl_server.socket_path.display());
@@ -556,12 +611,10 @@ fn main() {
             wl_server.state.notify_frame_presented();
             let _ = wl_server.display.flush_clients();
             if let Some(mut c) = child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+                c.kill_and_wait();
             }
         }
         RunMode::GpuBench { iters, out_png } => {
-            let mut child = child;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             while wl_server.state.latest_frame.is_none() && Instant::now() < deadline {
                 if let Err(err) = wl_server.poll_once() {
@@ -569,19 +622,19 @@ fn main() {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            let frame = wl_server.state.latest_frame.clone().expect(
-                "Timed out waiting for Wayland client to commit frame for --bench-gpu",
-            );
+            let frame = wl_server.state.latest_frame.clone().ok_or_else(|| {
+                "Timed out waiting for Wayland client to commit frame for --bench-gpu".to_string()
+            })?;
 
             unsafe {
-                let mut engine = VulkanGlassEngine::new_with_config(
+                let mut engine = VulkanGlassEngine::try_new_with_config(
                     width,
                     height,
                     atmosphere,
                     &[],
                     false,
                     &runtime_cfg,
-                );
+                )?;
                 let underlay_slice = frame.underlay_bgra.as_deref().map(|v| v.as_slice());
                 let overlay_slice = Some(frame.bgra_pixels.as_slice());
 
@@ -708,12 +761,10 @@ fn main() {
             wl_server.state.notify_frame_presented();
             let _ = wl_server.display.flush_clients();
             if let Some(mut c) = child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+                c.kill_and_wait();
             }
         }
         RunMode::DamageSweepBench { iters } => {
-            let mut child = child;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             while wl_server.state.latest_frame.is_none() && Instant::now() < deadline {
                 if let Err(err) = wl_server.poll_once() {
@@ -721,19 +772,20 @@ fn main() {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            let frame = wl_server.state.latest_frame.clone().expect(
-                "Timed out waiting for Wayland client to commit frame for --bench-damage-sweep",
-            );
+            let frame = wl_server.state.latest_frame.clone().ok_or_else(|| {
+                "Timed out waiting for Wayland client to commit frame for --bench-damage-sweep"
+                    .to_string()
+            })?;
 
             unsafe {
-                let mut engine = VulkanGlassEngine::new_with_config(
+                let mut engine = VulkanGlassEngine::try_new_with_config(
                     width,
                     height,
                     atmosphere,
                     &[],
                     false,
                     &runtime_cfg,
-                );
+                )?;
                 let underlay_slice = frame.underlay_bgra.as_deref().map(|v| v.as_slice());
                 let overlay_slice = Some(frame.bgra_pixels.as_slice());
 
@@ -828,7 +880,7 @@ fn main() {
                         seq_o += 1;
                     }
                     let partial_avg = partial_sum / iters as f64;
-                    let max_diff = max_rgba_diff(&ref_rgba, &check_rgba);
+                    let max_diff = max_rgba_diff(&ref_rgba, &check_rgba)?;
                     let speedup = full_avg / partial_avg.max(0.001);
                     let winner = if partial_avg < full_avg { "Partial" } else { "Full" };
                     println!(
@@ -841,16 +893,29 @@ fn main() {
             wl_server.state.notify_frame_presented();
             let _ = wl_server.display.flush_clients();
             if let Some(mut c) = child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+                c.kill_and_wait();
             }
         }
         RunMode::WaylandDaemon => {
-            println!("Liquid Glass Kit Wayland Compositor listening on {}", wl_server.socket_path.display());
-            println!("设置 XDG_RUNTIME_DIR={} WAYLAND_DISPLAY={} 运行 Wayland 客户端。", runtime_dir.display(), socket_name);
-            let _child = child;
-            loop {
+            #[cfg(unix)]
+            install_shutdown_signal_handlers();
+            println!(
+                "Liquid Glass Kit Wayland Compositor listening on {}",
+                wl_server.socket_path.display()
+            );
+            println!(
+                "设置 XDG_RUNTIME_DIR={} WAYLAND_DISPLAY={} 运行 Wayland 客户端。",
+                runtime_dir.display(),
+                socket_name
+            );
+            while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                if let Some(ref mut c) = child {
+                    c.poll_reap();
+                }
                 if let Err(err) = wl_server.poll_once() {
+                    if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                        break;
+                    }
                     eprintln!("[harness-compositor] warning: Wayland daemon poll_once error (continuing): {err}");
                     std::thread::sleep(Duration::from_millis(16));
                     continue;
@@ -861,20 +926,25 @@ fn main() {
                 }
                 std::thread::sleep(Duration::from_millis(8));
             }
+            println!("[harness-compositor] shutdown signal received; cleaning up child and Wayland socket...");
+            // 退出作用域自动触发 ChildGuard::drop（kill+wait）与 WaylandCompositorServer::drop（清理 socket 与 .lock）
         }
         RunMode::DrmProbe
         | RunMode::TestDmaBufInterop { .. }
         | RunMode::VerifySweepAnim { .. } => unreachable!(),
     }
+    Ok(())
 }
 
-fn max_rgba_diff(a: &[u8], b: &[u8]) -> u8 {
-    assert_eq!(a.len(), b.len(), "RGBA buffer length mismatch");
-    a.iter()
+fn max_rgba_diff(a: &[u8], b: &[u8]) -> Result<u8, String> {
+    if a.len() != b.len() {
+        return Err(format!("RGBA buffer length mismatch: {} vs {}", a.len(), b.len()));
+    }
+    Ok(a.iter()
         .zip(b.iter())
         .map(|(&x, &y)| x.abs_diff(y))
         .max()
-        .unwrap_or(0)
+        .unwrap_or(0))
 }
 
 fn count_changed_pixels(a: &[u8], b: &[u8]) -> usize {
@@ -900,11 +970,12 @@ fn run_e2e_sweep_animation_verification(
     frames: usize,
     out_dir: &std::path::Path,
     timeout_ms: u64,
-) {
-    let capture_sequence = |retained_on: bool, tag: &str| -> (Vec<Vec<u8>>, Vec<f32>, Vec<f32>) {
+) -> Result<(), String> {
+    type SweepCapture = (Vec<Vec<u8>>, Vec<f32>, Vec<f32>);
+    let capture_sequence = |retained_on: bool, tag: &str| -> Result<SweepCapture, String> {
         let sock = format!("wayland-sweep-{tag}-{}", std::process::id());
         let mut wl = WaylandCompositorServer::start(runtime_dir, &sock, width, height)
-            .expect("start sweep verify wayland server");
+            .map_err(|e| format!("start sweep verify wayland server: {e}"))?;
         let mut cfg = base_cfg.clone();
         cfg.retained_layer_cache = retained_on;
         cfg.wave_effects_enabled = true;
@@ -922,24 +993,27 @@ fn run_e2e_sweep_animation_verification(
             "--retained-cache".into(),
             if retained_on { "on" } else { "off" }.into(),
         ];
-        let mut child = spawn_wayland_client(
-            client_bin,
-            runtime_dir,
-            &sock,
-            Atmosphere::GalleryDark,
-            &cfg,
-            &extra,
+        let mut child = ChildGuard::new(
+            spawn_wayland_client(
+                client_bin,
+                runtime_dir,
+                &sock,
+                Atmosphere::GalleryDark,
+                &cfg,
+                &extra,
+            )
+            .map_err(|e| format!("spawn sweep verify client {}: {e}", client_bin.display()))?,
         );
 
         let mut engine = unsafe {
-            VulkanGlassEngine::new_with_config(
+            VulkanGlassEngine::try_new_with_config(
                 width,
                 height,
                 Atmosphere::GalleryDark,
                 &[],
                 false,
                 &cfg,
-            )
+            )?
         };
 
         let mut seq_pixels = Vec::with_capacity(frames);
@@ -959,14 +1033,17 @@ fn run_e2e_sweep_animation_verification(
                         break;
                     }
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "Timed out waiting for Sweep frame {k} (retained={retained_on})"
-                );
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Timed out waiting for Sweep frame {k} (retained={retained_on})"
+                    ));
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
 
-            let frame = wl.state.latest_frame.clone().unwrap();
+            let Some(frame) = wl.state.latest_frame.clone() else {
+                return Err(format!("missing committed frame for Sweep frame {k}"));
+            };
             let underlay_slice = frame.underlay_bgra.as_deref().map(|v| v.as_slice());
             let overlay_slice = Some(frame.bgra_pixels.as_slice());
             let u_ext = (frame.underlay_width > 0 && frame.underlay_height > 0)
@@ -1011,7 +1088,7 @@ fn run_e2e_sweep_animation_verification(
                         dump_path.as_deref(),
                         Some(&mut rgba),
                     )
-                    .expect("sweep anim frame render failed")
+                    .map_err(|e| format!("sweep anim frame {k} render failed: {e}"))?
             };
             seq_pixels.push(rgba);
             seq_progress.push(frame.sweep.progress);
@@ -1021,42 +1098,41 @@ fn run_e2e_sweep_animation_verification(
             let _ = wl.display.flush_clients();
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
-        (seq_pixels, seq_progress, seq_damage_pct)
+        child.kill_and_wait();
+        Ok((seq_pixels, seq_progress, seq_damage_pct))
     };
 
-    let (pix_on, prog_on, dmg_on) = capture_sequence(true, "on");
-    let (pix_off, prog_off, _dmg_off) = capture_sequence(false, "off");
+    let (pix_on, prog_on, dmg_on) = capture_sequence(true, "on")?;
+    let (pix_off, prog_off, _dmg_off) = capture_sequence(false, "off")?;
 
     println!("=== Liquid Glass Kit · E2E Continuous Sweep Animation RetainedLayerCache Verification ({frames} frames) ===");
     println!("| Frame | Sweep Progress | Mip Dirty % | Diff vs Prev Frame (px) | Retained ON vs OFF MaxDiff | Status |");
     println!("|---:|---:|---:|---:|---:|---|");
 
     for k in 0..frames {
-        assert!(
-            (prog_on[k] - prog_off[k]).abs() < 1e-4,
-            "Frame {k} sweep progress diverged: on={} off={}",
-            prog_on[k],
-            prog_off[k]
-        );
-        let on_vs_off_diff = max_rgba_diff(&pix_on[k], &pix_off[k]);
+        if (prog_on[k] - prog_off[k]).abs() >= 1e-4 {
+            return Err(format!(
+                "Frame {k} sweep progress diverged: on={} off={}",
+                prog_on[k], prog_off[k]
+            ));
+        }
+        let on_vs_off_diff = max_rgba_diff(&pix_on[k], &pix_off[k])?;
         let changed_vs_prev = if k == 0 {
             0
         } else {
             count_changed_pixels(&pix_on[k - 1], &pix_on[k])
         };
-        if k > 0 {
-            assert!(
-                changed_vs_prev > 50_000,
+        if k > 0 && changed_vs_prev <= 50_000 {
+            return Err(format!(
                 "Frame {k} appears frozen/stale vs frame {} (changed_px={changed_vs_prev})",
                 k - 1
-            );
+            ));
         }
-        assert_eq!(
-            on_vs_off_diff, 0,
-            "Frame {k} RetainedCache ON diverged from OFF (max_diff={on_vs_off_diff})"
-        );
+        if on_vs_off_diff != 0 {
+            return Err(format!(
+                "Frame {k} RetainedCache ON diverged from OFF (max_diff={on_vs_off_diff})"
+            ));
+        }
         println!(
             "| {:5} | {:13.0}% | {:10.1}% | {:23} | {:26} | PASS |",
             k + 1,
@@ -1067,4 +1143,38 @@ fn run_e2e_sweep_animation_verification(
         );
     }
     println!("ALL {frames} CONTINUOUS SWEEP ANIMATION FRAMES VERIFIED BIT-EXACT (0 STALE FRAMES)!");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChildGuard;
+    use std::process::Command;
+
+    #[cfg(unix)]
+    #[test]
+    fn child_guard_kills_and_reaps_spawned_process_on_drop() {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn /bin/sleep");
+        let pid = child.id() as libc::pid_t;
+        {
+            let _guard = ChildGuard::new(child);
+            // 仍在作用域内时子进程存活
+            assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        }
+        // Drop 后必须已被彻底 kill + wait 回收（不应残存为孤儿或僵尸）
+        let rc = unsafe { libc::kill(pid, 0) };
+        let err = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(
+            rc, -1,
+            "child pid {pid} should no longer exist after ChildGuard::drop"
+        );
+        assert_eq!(
+            err,
+            Some(libc::ESRCH),
+            "expected ESRCH after ChildGuard::drop, got errno={err:?}"
+        );
+    }
 }

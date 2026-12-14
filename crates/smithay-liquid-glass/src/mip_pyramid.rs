@@ -648,14 +648,17 @@ impl BackdropMipPyramid {
             None
         };
 
-        let mip1_old_layout = if partial_rect.is_some() {
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        let (mip1_old_layout, mip1_src_access) = if partial_rect.is_some() {
+            (
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::SHADER_READ,
+            )
         } else {
-            vk::ImageLayout::UNDEFINED
+            (vk::ImageLayout::UNDEFINED, vk::AccessFlags::empty())
         };
 
         let to_general = vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_access_mask(mip1_src_access)
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
             .old_layout(mip1_old_layout)
             .new_layout(vk::ImageLayout::GENERAL)

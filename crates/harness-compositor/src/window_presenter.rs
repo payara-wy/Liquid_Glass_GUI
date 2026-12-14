@@ -104,7 +104,7 @@ struct SwapchainState {
     needs_recreate: bool,
 }
 
-type ClientSpawner = Box<dyn FnOnce() -> Child>;
+type ClientSpawner = Box<dyn FnOnce() -> std::io::Result<Child>>;
 
 struct InteractiveApp {
     launch_cfg: WindowLaunchConfig,
@@ -122,6 +122,7 @@ struct InteractiveApp {
     engine: Option<VulkanGlassEngine>,
     swapchain: Option<SwapchainState>,
     last_frame: Instant,
+    init_error: Option<String>,
 }
 
 struct BuiltSwapchain {
@@ -237,6 +238,72 @@ impl InteractiveApp {
     }
 
     fn init_vulkan_window(&mut self, event_loop: &ActiveEventLoop) {
+        if let Err(err) = self.try_init_vulkan_window(event_loop) {
+            eprintln!("[harness-compositor] interactive Vulkan window initialization failed: {err}");
+            self.init_error = Some(err);
+            event_loop.exit();
+        }
+    }
+
+    fn try_init_vulkan_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        struct WindowVulkanGuard {
+            instance: Option<ash::Instance>,
+            surface_loader: Option<ash::khr::surface::Instance>,
+            surface: Option<vk::SurfaceKHR>,
+            engine: Option<VulkanGlassEngine>,
+            swapchain_loader: Option<ash::khr::swapchain::Device>,
+            swapchain: Option<vk::SwapchainKHR>,
+            views: Vec<vk::ImageView>,
+            cmd_pool: Option<vk::CommandPool>,
+            frame_slots: Vec<FrameSlot>,
+            render_finished_sems: Vec<vk::Semaphore>,
+        }
+        impl Drop for WindowVulkanGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(ref eng) = self.engine {
+                        let _ = eng.device.device_wait_idle();
+                        for sem in self.render_finished_sems.drain(..) {
+                            if sem != vk::Semaphore::null() {
+                                eng.device.destroy_semaphore(sem, None);
+                            }
+                        }
+                        for slot in self.frame_slots.drain(..) {
+                            if slot.in_flight != vk::Fence::null() {
+                                eng.device.destroy_fence(slot.in_flight, None);
+                            }
+                            if slot.image_available != vk::Semaphore::null() {
+                                eng.device.destroy_semaphore(slot.image_available, None);
+                            }
+                        }
+                        if let Some(cp) = self.cmd_pool.take() {
+                            eng.device.destroy_command_pool(cp, None);
+                        }
+                        for v in self.views.drain(..) {
+                            eng.device.destroy_image_view(v, None);
+                        }
+                        if let (Some(scl), Some(sc)) =
+                            (self.swapchain_loader.as_ref(), self.swapchain.take())
+                        {
+                            if sc != vk::SwapchainKHR::null() {
+                                scl.destroy_swapchain(sc, None);
+                            }
+                        }
+                    }
+                    if let (Some(sl), Some(surf)) =
+                        (self.surface_loader.as_ref(), self.surface.take())
+                    {
+                        sl.destroy_surface(surf, None);
+                    }
+                    if let Some(eng) = self.engine.take() {
+                        drop(eng);
+                    } else if let Some(inst) = self.instance.take() {
+                        inst.destroy_instance(None);
+                    }
+                }
+            }
+        }
+
         let monitor = event_loop
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next());
@@ -271,7 +338,11 @@ impl InteractiveApp {
         if self.launch_cfg.fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor.clone())));
         }
-        let window = Arc::new(event_loop.create_window(attrs).expect("create winit window"));
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|e| format!("create winit window: {e}"))?,
+        );
         let actual_scale = window.scale_factor();
         self.scale_factor = if actual_scale.is_finite() && actual_scale > 0.25 {
             actual_scale
@@ -292,16 +363,37 @@ impl InteractiveApp {
         }
         .clamp(240, 8192);
 
-        let display_handle = window.display_handle().expect("display_handle").as_raw();
-        let window_handle = window.window_handle().expect("window_handle").as_raw();
-        let required_exts =
-            ash_window::enumerate_required_extensions(display_handle).expect("vulkan window exts");
+        let display_handle = window
+            .display_handle()
+            .map_err(|e| format!("winit display_handle: {e}"))?
+            .as_raw();
+        let window_handle = window
+            .window_handle()
+            .map_err(|e| format!("winit window_handle: {e}"))?
+            .as_raw();
+        let required_exts = ash_window::enumerate_required_extensions(display_handle)
+            .map_err(|e| format!("enumerate required Vulkan window extensions: {e:?}"))?;
 
         unsafe {
+            let mut guard = WindowVulkanGuard {
+                instance: None,
+                surface_loader: None,
+                surface: None,
+                engine: None,
+                swapchain_loader: None,
+                swapchain: None,
+                views: Vec::new(),
+                cmd_pool: None,
+                frame_slots: Vec::new(),
+                render_finished_sems: Vec::new(),
+            };
+
             // 先创建 Instance + Surface 并探测真实支持的 Swapchain 色彩格式，再构建匹配格式的 Dynamic Rendering 管线
-            let (entry, instance) = VulkanGlassEngine::create_vulkan_instance(required_exts);
+            let (entry, instance) = VulkanGlassEngine::try_create_vulkan_instance(required_exts)?;
+            guard.instance = Some(instance.clone());
+
             let (phys_dev, queue_family_idx, props) =
-                VulkanGlassEngine::pick_vulkan_13_physical_device(&instance);
+                VulkanGlassEngine::try_pick_vulkan_13_physical_device(&instance)?;
 
             let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
             let surface = ash_window::create_surface(
@@ -311,12 +403,14 @@ impl InteractiveApp {
                 window_handle,
                 None,
             )
-            .expect("create VkSurfaceKHR");
+            .map_err(|e| format!("create VkSurfaceKHR: {e:?}"))?;
+            guard.surface_loader = Some(surface_loader.clone());
+            guard.surface = Some(surface);
 
             let formats = surface_loader
                 .get_physical_device_surface_formats(phys_dev, surface)
                 .unwrap_or_default();
-            let Some(chosen_fmt) = formats
+            let chosen_fmt = formats
                 .iter()
                 .copied()
                 .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
@@ -327,20 +421,12 @@ impl InteractiveApp {
                         .find(|f| f.format == vk::Format::R8G8B8A8_UNORM)
                 })
                 .or_else(|| formats.first().copied())
-            else {
-                eprintln!(
-                    "[harness-compositor] VkSurfaceKHR reported zero supported surface formats; exiting"
-                );
-                surface_loader.destroy_surface(surface, None);
-                instance.destroy_instance(None);
-                event_loop.exit();
-                return;
-            };
+                .ok_or_else(|| "VkSurfaceKHR reported zero supported surface formats".to_string())?;
 
             // 以探测后的真实窗口物理尺寸创建引擎与 Swapchain（兼容平铺 WM 强制尺寸与 HiDPI）
             let caps = surface_loader
                 .get_physical_device_surface_capabilities(phys_dev, surface)
-                .expect("surface capabilities");
+                .map_err(|e| format!("query surface capabilities: {e:?}"))?;
             let initial_extent = if caps.current_extent.width != u32::MAX
                 && caps.current_extent.height != u32::MAX
                 && caps.current_extent.width > 0
@@ -356,7 +442,7 @@ impl InteractiveApp {
                 }
             };
 
-            let engine = VulkanGlassEngine::new_with_instance_and_format(
+            let engine = VulkanGlassEngine::try_new_with_instance_and_format(
                 entry,
                 instance,
                 phys_dev,
@@ -368,25 +454,127 @@ impl InteractiveApp {
                 true,
                 chosen_fmt.format,
                 &self.runtime_cfg,
-            );
+            )?;
+            // 引擎已接管 instance 生命周期，释放 guard.instance 的独立所有权，避免重复 destroy_instance
+            guard.instance = None;
+            guard.engine = Some(engine);
 
-            let swapchain_loader = ash::khr::swapchain::Device::new(&engine.instance, &engine.device);
+            let (swapchain_loader, built) = {
+                let eng = guard
+                    .engine
+                    .as_ref()
+                    .ok_or_else(|| "internal error: missing engine".to_string())?;
+                let swapchain_loader = ash::khr::swapchain::Device::new(&eng.instance, &eng.device);
+                let built = Self::create_swapchain_objects(
+                    eng,
+                    &surface_loader,
+                    &swapchain_loader,
+                    surface,
+                    chosen_fmt,
+                    initial_extent,
+                    vk::SwapchainKHR::null(),
+                )
+                .ok_or_else(|| "create initial Vulkan swapchain failed".to_string())?;
+                (swapchain_loader, built)
+            };
             let BuiltSwapchain {
                 swapchain,
                 images,
                 views,
                 extent,
                 present_mode: chosen_present,
-            } = Self::create_swapchain_objects(
-                &engine,
-                &surface_loader,
-                &swapchain_loader,
-                surface,
-                chosen_fmt,
-                initial_extent,
-                vk::SwapchainKHR::null(),
+            } = built;
+            guard.swapchain_loader = Some(swapchain_loader);
+            guard.swapchain = Some(swapchain);
+            guard.views = views;
+
+            let (frames_in_flight, device_name, effective_profile, use_half_mip, partial_damage_mip) = {
+                let eng = guard
+                    .engine
+                    .as_ref()
+                    .ok_or_else(|| "internal error: missing engine".to_string())?;
+                let frames_in_flight = eng.resolved_cfg.frames_in_flight.clamp(1, 3);
+                let cmd_pool = eng
+                    .device
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                            .queue_family_index(eng.queue_family_idx),
+                        None,
+                    )
+                    .map_err(|e| format!("create presenter command pool: {e:?}"))?;
+                guard.cmd_pool = Some(cmd_pool);
+                let cmd_bufs = eng
+                    .device
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(cmd_pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(frames_in_flight as u32),
+                    )
+                    .map_err(|e| format!("allocate presenter command buffers: {e:?}"))?;
+
+                let sem_info = vk::SemaphoreCreateInfo::default();
+                let fence_info =
+                    vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+                for cmd_buf in cmd_bufs {
+                    let image_available = eng
+                        .device
+                        .create_semaphore(&sem_info, None)
+                        .map_err(|e| format!("create image_available semaphore: {e:?}"))?;
+                    let in_flight = match eng.device.create_fence(&fence_info, None) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            eng.device.destroy_semaphore(image_available, None);
+                            return Err(format!("create in_flight fence: {e:?}"));
+                        }
+                    };
+                    guard.frame_slots.push(FrameSlot {
+                        image_available,
+                        in_flight,
+                        cmd_buf,
+                        held_dmabuf_releases: Vec::with_capacity(2),
+                    });
+                }
+                for _ in 0..images.len() {
+                    let sem = eng
+                        .device
+                        .create_semaphore(&sem_info, None)
+                        .map_err(|e| format!("create render_finished semaphore: {e:?}"))?;
+                    guard.render_finished_sems.push(sem);
+                }
+                (
+                    frames_in_flight,
+                    eng.device_name.clone(),
+                    eng.resolved_cfg.effective_profile,
+                    eng.resolved_cfg.use_half_mip,
+                    eng.resolved_cfg.partial_damage_mip,
+                )
+            };
+
+            let images_in_flight = vec![vk::Fence::null(); images.len()];
+            let (
+                Some(engine),
+                Some(surface_loader),
+                Some(swapchain_loader),
+                Some(surface),
+                Some(swapchain),
+                Some(cmd_pool),
+            ) = (
+                guard.engine.take(),
+                guard.surface_loader.take(),
+                guard.swapchain_loader.take(),
+                guard.surface.take(),
+                guard.swapchain.take(),
+                guard.cmd_pool.take(),
             )
-            .expect("create initial swapchain");
+            else {
+                return Err("internal error: incomplete interactive Vulkan state".to_string());
+            };
+            let views = std::mem::take(&mut guard.views);
+            let frame_slots = std::mem::take(&mut guard.frame_slots);
+            let render_finished_sems = std::mem::take(&mut guard.render_finished_sems);
+            std::mem::forget(guard);
 
             self.width = extent.width;
             self.height = extent.height;
@@ -398,50 +586,17 @@ impl InteractiveApp {
             );
             let _ = self.wl_server.display.flush_clients();
             if let Some(spawn_fn) = self.pending_client.take() {
-                self.child_client = Some(spawn_fn());
+                match spawn_fn() {
+                    Ok(child) => self.child_client = Some(child),
+                    Err(e) => {
+                        eprintln!("[harness-compositor] warning: failed to spawn client process: {e}");
+                    }
+                }
             }
-
-            let frames_in_flight = engine.resolved_cfg.frames_in_flight.clamp(1, 3);
-            let cmd_pool = engine
-                .device
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-                        .queue_family_index(engine.queue_family_idx),
-                    None,
-                )
-                .expect("create presenter cmd_pool");
-            let cmd_bufs = engine
-                .device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(cmd_pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(frames_in_flight as u32),
-                )
-                .expect("allocate presenter cmd_bufs");
-
-            let sem_info = vk::SemaphoreCreateInfo::default();
-            let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
-            let mut frame_slots = Vec::with_capacity(frames_in_flight);
-            for cmd_buf in cmd_bufs {
-                frame_slots.push(FrameSlot {
-                    image_available: engine.device.create_semaphore(&sem_info, None).unwrap(),
-                    in_flight: engine.device.create_fence(&fence_info, None).unwrap(),
-                    cmd_buf,
-                    held_dmabuf_releases: Vec::with_capacity(2),
-                });
-            }
-            let mut render_finished_sems = Vec::with_capacity(images.len());
-            for _ in 0..images.len() {
-                render_finished_sems
-                    .push(engine.device.create_semaphore(&sem_info, None).unwrap());
-            }
-            let images_in_flight = vec![vk::Fence::null(); images.len()];
 
             println!("=== Liquid Glass Kit · Wayland + Vulkan 1.3 Interactive Window ===");
             println!("Wayland Socket : {}", self.wl_server.socket_path.display());
-            println!("Vulkan Device  : {}", engine.device_name);
+            println!("Vulkan Device  : {device_name}");
             if let Some((mw, mh)) = monitor_phys {
                 println!(
                     "Native Monitor : {}x{} (scale={:.2}x, fullscreen={})",
@@ -454,10 +609,7 @@ impl InteractiveApp {
             );
             println!(
                 "Runtime Profile: {:?} (frames_in_flight={}, half_mip={}, partial_mip={})",
-                engine.resolved_cfg.effective_profile,
-                frames_in_flight,
-                engine.resolved_cfg.use_half_mip,
-                engine.resolved_cfg.partial_damage_mip
+                effective_profile, frames_in_flight, use_half_mip, partial_damage_mip
             );
             println!("快捷键         : [1-4] 切换页面/氛围 | [T] 浅/深主题 | [F11] 全屏 | [ESC] 退出");
 
@@ -481,6 +633,7 @@ impl InteractiveApp {
                 needs_recreate: false,
             });
         }
+        Ok(())
     }
 
     fn recreate_swapchain(&mut self) -> bool {
@@ -1217,9 +1370,9 @@ pub fn run_interactive_window(
     launch_cfg: WindowLaunchConfig,
     atmosphere: Atmosphere,
     runtime_cfg: GlassRuntimeConfig,
-    pending_client: Option<Box<dyn FnOnce() -> Child>>,
-) {
-    let event_loop = EventLoop::new().expect("create winit event loop");
+    pending_client: Option<Box<dyn FnOnce() -> std::io::Result<Child>>>,
+) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("create winit event loop: {e}"))?;
     let mut app = InteractiveApp {
         launch_cfg,
         width: launch_cfg.explicit_width.unwrap_or(1440),
@@ -1236,8 +1389,15 @@ pub fn run_interactive_window(
         engine: None,
         swapchain: None,
         last_frame: Instant::now(),
+        init_error: None,
     };
-    event_loop.run_app(&mut app).expect("run interactive window");
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| format!("run interactive window event loop: {e}"))?;
+    if let Some(err) = app.init_error.take() {
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

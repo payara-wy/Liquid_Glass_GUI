@@ -13,6 +13,10 @@
       the shared Vulkan backdrop on wl_surface.commit.
     </description>
 
+    <enum name="error">
+      <entry name="role" value="0" summary="wl_surface already has a conflicting glass overlay or inner-content role"/>
+    </enum>
+
     <request name="destroy" type="destructor"/>
 
     <request name="get_glass_surface">
@@ -27,6 +31,11 @@
       set_last_* / add_last_droplet / set_sweep_wave and applied atomically on
       the next wl_surface.commit. Every request stays well under WL_CLOSURE_MAX_ARGS (20).
     </description>
+
+    <enum name="error">
+      <entry name="role" value="0" summary="wl_surface already has a conflicting role or belongs to another z_glass_surface_v1"/>
+      <entry name="invalid_surface" value="1" summary="surface does not belong to the calling client or is invalid"/>
+    </enum>
 
     <request name="destroy" type="destructor"/>
 

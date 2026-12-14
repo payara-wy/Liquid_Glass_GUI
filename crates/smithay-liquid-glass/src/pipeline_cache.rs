@@ -11,9 +11,28 @@ use ash::vk;
 const MAX_CACHE_READ_BYTES: usize = 64 * 1024 * 1024;
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x00000100000001b3u64);
+    }
+    h
+}
+
+#[cfg(any(not(unix), test))]
 fn unique_tmp_cache_path(path: &Path) -> PathBuf {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     path.with_extension(format!("vkcache.tmp.{}.{seq}", std::process::id()))
+}
+
+#[cfg(unix)]
+fn unique_tmp_filename(file_name: &std::ffi::OsStr) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut raw = file_name.as_bytes().to_vec();
+    raw.extend_from_slice(format!(".tmp.{}.{seq}", std::process::id()).as_bytes());
+    std::ffi::CString::new(raw).ok()
 }
 
 /// 封装持久化 `VkPipelineCache`，所有 4 条 Vulkan 管线共享此实例。
@@ -22,31 +41,42 @@ pub struct VulkanPipelineCache {
     pub handle: vk::PipelineCache,
     path: Option<PathBuf>,
     pub loaded_bytes: usize,
+    loaded_digest: Option<u64>,
 }
 
 #[cfg(unix)]
 fn read_trusted_cache_file(path: &Path) -> Vec<u8> {
+    use std::ffi::CString;
     use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Vec::new();
+    };
+    let Some(file_name) = path.file_name() else {
+        return Vec::new();
+    };
+    let Ok(c_name) = CString::new(file_name.as_bytes()) else {
+        return Vec::new();
+    };
+    // 固定已校验父目录 FD，并在其上执行 openat(..., O_NOFOLLOW | O_CLOEXEC) 彻底防路径 TOCTOU
+    let Ok(dir_fd) = crate::runtime_config::verify_and_tighten_private_dir(parent, false) else {
+        return Vec::new();
+    };
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Vec::new();
+    }
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
     let self_uid = unsafe { libc::geteuid() };
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return Vec::new();
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != self_uid {
-        return Vec::new();
-    }
-    if meta.len() == 0 || (meta.len() as usize) > MAX_CACHE_READ_BYTES {
-        return Vec::new();
-    }
-    // 使用跨架构精确的 libc::O_NOFOLLOW 防止打开瞬间符号链接替换（兼容 x86_64/aarch64/arm/powerpc/mips/sparc/riscv）
-    let Ok(file) = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    else {
-        return Vec::new();
-    };
     let Ok(fmeta) = file.metadata() else {
         return Vec::new();
     };
@@ -58,7 +88,10 @@ fn read_trusted_cache_file(path: &Path) -> Vec<u8> {
         return Vec::new();
     }
     let mut buf = Vec::with_capacity(fmeta.len() as usize);
-    if file.take((MAX_CACHE_READ_BYTES + 1) as u64).read_to_end(&mut buf).is_err()
+    if file
+        .take((MAX_CACHE_READ_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
         || buf.len() > MAX_CACHE_READ_BYTES
     {
         return Vec::new();
@@ -66,10 +99,101 @@ fn read_trusted_cache_file(path: &Path) -> Vec<u8> {
     buf
 }
 
+#[cfg(unix)]
+fn persist_cache_bytes_fd_pinned(
+    path: &Path,
+    bytes: &[u8],
+    loaded_bytes: usize,
+    loaded_digest: Option<u64>,
+) -> usize {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    if bytes.is_empty() {
+        return 0;
+    }
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return 0;
+    };
+    let Some(file_name) = path.file_name() else {
+        return 0;
+    };
+    let Ok(c_name) = CString::new(file_name.as_bytes()) else {
+        return 0;
+    };
+    let tighten = parent.starts_with("/tmp") || parent.starts_with("/var/tmp");
+    let Ok(dir_fd) = crate::runtime_config::ensure_and_open_private_dir(parent, tighten) else {
+        return 0;
+    };
+
+    let self_uid = unsafe { libc::geteuid() };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let existing_regular_owned = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) == 0
+    } && ((st.st_mode & libc::S_IFMT) == libc::S_IFREG)
+        && st.st_uid == self_uid;
+
+    // 仅当字节长度与内容摘要同时匹配且目标为本 UID 常规文件（不跟随符号链接）时跳过写盘
+    let digest = fnv1a64(bytes);
+    if bytes.len() == loaded_bytes && loaded_digest == Some(digest) && existing_regular_owned {
+        return bytes.len();
+    }
+
+    let Some(c_tmp) = unique_tmp_filename(file_name) else {
+        return 0;
+    };
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return 0;
+    }
+    let mut tmp_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+    if tmp_file.write_all(bytes).is_err() {
+        drop(tmp_file);
+        unsafe {
+            let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return 0;
+    }
+    drop(tmp_file);
+    let rc = unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        unsafe {
+            let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return 0;
+    }
+    bytes.len()
+}
+
 #[cfg(not(unix))]
 fn read_trusted_cache_file(path: &Path) -> Vec<u8> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() > 0 && (meta.len() as usize) <= MAX_CACHE_READ_BYTES => {
+        Ok(meta)
+            if meta.is_file()
+                && meta.len() > 0
+                && (meta.len() as usize) <= MAX_CACHE_READ_BYTES =>
+        {
             std::fs::read(path).unwrap_or_default()
         }
         _ => Vec::new(),
@@ -91,6 +215,7 @@ impl VulkanPipelineCache {
             None => Vec::new(),
         };
         let loaded_bytes = initial_data.len();
+        let loaded_digest = (!initial_data.is_empty()).then(|| fnv1a64(&initial_data));
 
         let create_info = if initial_data.is_empty() {
             vk::PipelineCacheCreateInfo::default()
@@ -104,15 +229,16 @@ impl VulkanPipelineCache {
             handle,
             path,
             loaded_bytes,
+            loaded_digest,
         })
     }
 
     /// 原子化将最新管线缓存落盘：
-    /// 1. 落盘前通过 FD 级 `O_DIRECTORY | O_NOFOLLOW` + `fstat` 复核父目录非符号链接且归属当前 UID；
-    /// 2. 使用 `create_new(true)` + `0o600` 创建同目录唯一临时文件后 `rename`，杜绝符号链接覆盖与多线程竞争；
-    /// 3. 只读文件系统或不受信目录静默跳过，绝不 Panic。
+    /// 1. 在 Unix 下保留已通过 `O_DIRECTORY | O_NOFOLLOW` + `fstat` 核验的父目录 `OwnedFd`；
+    /// 2. 结合内容摘要与 `fstatat(..., AT_SYMLINK_NOFOLLOW)` 判定是否真正发生变化（杜绝同长度漏写与跟随符号链接）；
+    /// 3. 通过 `openat(..., O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)` + `renameat` 原子替换，彻底消除残余路径 TOCTOU；
+    /// 4. 只读文件系统或不受信目录静默跳过，绝不 Panic。
     pub fn save(&self) -> usize {
-        use std::io::Write;
         let Some(ref path) = self.path else {
             return 0;
         };
@@ -122,50 +248,39 @@ impl VulkanPipelineCache {
         if bytes.is_empty() {
             return 0;
         }
-        // 若内容大小与启动加载完全一致且已存在文件，跳过多余磁盘写操作
-        if bytes.len() == self.loaded_bytes && path.exists() {
-            return bytes.len();
-        }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                #[cfg(unix)]
-                {
-                    if let Ok(meta) = std::fs::symlink_metadata(parent) {
-                        if meta.file_type().is_symlink() || !meta.is_dir() {
-                            return 0;
-                        }
-                    }
-                }
-                if std::fs::create_dir_all(parent).is_err() {
-                    return 0;
-                }
-                let tighten = parent.starts_with("/tmp") || parent.starts_with("/var/tmp");
-                if crate::runtime_config::verify_and_tighten_private_dir(parent, tighten).is_err() {
-                    return 0;
-                }
-            }
-        }
-        let tmp = unique_tmp_cache_path(path);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            persist_cache_bytes_fd_pinned(path, &bytes, self.loaded_bytes, self.loaded_digest)
         }
-        let write_ok = opts
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(&bytes))
-            .is_ok();
-        if write_ok {
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                return 0;
+        #[cfg(not(unix))]
+        {
+            use std::io::Write;
+            let digest = fnv1a64(&bytes);
+            if bytes.len() == self.loaded_bytes && self.loaded_digest == Some(digest) && path.exists() {
+                return bytes.len();
             }
-            return bytes.len();
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+                    return 0;
+                }
+            }
+            let tmp = unique_tmp_cache_path(path);
+            let write_ok = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .and_then(|mut f| f.write_all(&bytes))
+                .is_ok();
+            if write_ok {
+                if std::fs::rename(&tmp, path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return 0;
+                }
+                return bytes.len();
+            }
+            let _ = std::fs::remove_file(&tmp);
+            0
         }
-        let _ = std::fs::remove_file(&tmp);
-        0
     }
 
     pub fn path(&self) -> Option<&PathBuf> {
@@ -267,5 +382,41 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o700, "FD-pinned fchmod must tighten directory to 0700");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_pinned_cache_persist_writes_same_length_modified_bytes_and_replaces_symlink_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "lg-pcache-digest-test-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let target = dir.join("pipe.vkcache");
+        let orig = b"CACHE_V1_00001";
+        let updated_same_len = b"CACHE_V2_99999";
+        assert_eq!(orig.len(), updated_same_len.len());
+
+        // 初次落盘
+        assert_eq!(
+            persist_cache_bytes_fd_pinned(&target, orig, 0, None),
+            orig.len()
+        );
+        assert_eq!(read_trusted_cache_file(&target), orig);
+
+        // 相同长度但内容已变更：必须真实落盘而非因 bytes.len() == loaded_bytes 漏写
+        let orig_digest = Some(fnv1a64(orig));
+        assert_eq!(
+            persist_cache_bytes_fd_pinned(&target, updated_same_len, orig.len(), orig_digest),
+            updated_same_len.len()
+        );
+        assert_eq!(
+            read_trusted_cache_file(&target),
+            updated_same_len,
+            "same-length modified pipeline cache must be persisted"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

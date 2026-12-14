@@ -90,6 +90,8 @@ pub enum DmaBufImportError {
     UnsupportedMultiPlane(usize),
     #[error("DMA-BUF plane 0 stride ({stride}) is smaller than row width ({min_stride})")]
     InvalidStride { stride: u32, min_stride: u32 },
+    #[error("Imported file descriptor is not a real Linux kernel dma-buf (OPAQUE_FD fallback disabled)")]
+    NotKernelDmaBuf,
     #[error("Failed to duplicate DMA-BUF fd: {0}")]
     FdDup(#[from] std::io::Error),
     #[error("No compatible Vulkan memory type for imported DMA-BUF fd")]
@@ -188,11 +190,11 @@ fn is_kernel_dmabuf_fd(fd: &OwnedFd) -> bool {
     }
 }
 
-/// 将 Wayland `zwp_linux_dmabuf_v1` 缓冲区零拷贝导入为可采样的 Vulkan `vk::Image` + `vk::ImageView`。
+/// 将 Wayland `zwp_linux_dmabuf_v1` 缓冲区零拷贝导入为可采样的 Vulkan `vk::Image` + `vk::ImageView`（生产默认严格模式）。
 ///
-/// - 若 FD 为真实内核 `dma-buf`，优先使用真机标准 `VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT`；
-/// - 若 FD 为无 `/dev/udmabuf` 容器下 `llvmpipe` 导出的 `OPAQUE_FD` (`memfd`)，优先使用 `OPAQUE_FD`
-///   以保持导出/导入端内存头偏移完全一致，并在 `ImportedDmaBufImage::handle_type` 中精确上报所用句柄类型。
+/// 生产路径仅接受真实内核 `dma-buf` 句柄并走 `VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT`；
+/// 非内核 DMA-BUF FD 直接返回 `Err(DmaBufImportError::NotKernelDmaBuf)`，绝不默认回退为 `OPAQUE_FD`
+/// 以避免违背 `VUID-VkImportMemoryFdInfoKHR-fd-00668`。
 ///
 /// # Safety
 /// - `instance`、`phys_dev` 与 `device` 必须为同一有效 Vulkan 1.3 设备；
@@ -205,45 +207,70 @@ pub unsafe fn import_dmabuf_to_vulkan(
     has_drm_modifiers: bool,
     dmabuf: &DmaBufBufferData,
 ) -> Result<ImportedDmaBufImage, DmaBufImportError> {
-    let Some(first_plane) = dmabuf.planes.first() else {
+    import_dmabuf_to_vulkan_with_options(instance, phys_dev, device, has_drm_modifiers, dmabuf, false)
+}
+
+/// 带显式软件测试回退开关的外部内存导入入口：
+/// 仅当 `allow_sw_opaque_fd == true` **且** 物理设备确认为 `vk::PhysicalDeviceType::CPU`（如无 `/dev/udmabuf`
+/// 容器内的 `llvmpipe`）时，才允许非内核 FD 走 `OPAQUE_FD` 回退；硬件 GPU 上恒定拒绝非内核 DMA-BUF FD。
+///
+/// # Safety
+/// 同 [`import_dmabuf_to_vulkan`]。
+pub unsafe fn import_dmabuf_to_vulkan_with_options(
+    instance: &ash::Instance,
+    phys_dev: vk::PhysicalDevice,
+    device: &ash::Device,
+    has_drm_modifiers: bool,
+    dmabuf: &DmaBufBufferData,
+    allow_sw_opaque_fd: bool,
+) -> Result<ImportedDmaBufImage, DmaBufImportError> {
+    if dmabuf.width == 0 || dmabuf.height == 0 || dmabuf.planes.is_empty() {
         return Err(DmaBufImportError::InvalidBuffer(dmabuf.width, dmabuf.height));
-    };
+    }
+    if dmabuf.planes.len() != 1 {
+        return Err(DmaBufImportError::UnsupportedMultiPlane(dmabuf.planes.len()));
+    }
+    let first_plane = &dmabuf.planes[0];
+    let min_stride = dmabuf
+        .width
+        .checked_mul(4)
+        .ok_or(DmaBufImportError::InvalidBuffer(dmabuf.width, dmabuf.height))?;
+    if first_plane.plane_idx != 0 || first_plane.stride < min_stride {
+        return Err(DmaBufImportError::InvalidStride {
+            stride: first_plane.stride,
+            min_stride,
+        });
+    }
+    if dmabuf.vk_format().is_none() {
+        return Err(DmaBufImportError::UnsupportedFormat(dmabuf.format));
+    }
 
-    let (primary, primary_mods, fallback, fallback_mods) = if is_kernel_dmabuf_fd(&first_plane.fd) {
-        (
-            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
-            has_drm_modifiers,
-            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
-            false,
-        )
-    } else {
-        (
-            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
-            false,
-            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
-            has_drm_modifiers,
-        )
-    };
-
-    match import_external_fd_with_type(
-        instance,
-        phys_dev,
-        device,
-        primary_mods,
-        dmabuf,
-        primary,
-    ) {
-        Ok(img) => Ok(img),
-        Err(primary_err) => import_external_fd_with_type(
+    if is_kernel_dmabuf_fd(&first_plane.fd) {
+        return import_external_fd_with_type(
             instance,
             phys_dev,
             device,
-            fallback_mods,
+            has_drm_modifiers,
             dmabuf,
-            fallback,
-        )
-        .map_err(|_| primary_err),
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+        );
     }
+
+    if allow_sw_opaque_fd {
+        let props = instance.get_physical_device_properties(phys_dev);
+        if props.device_type == vk::PhysicalDeviceType::CPU {
+            return import_external_fd_with_type(
+                instance,
+                phys_dev,
+                device,
+                false,
+                dmabuf,
+                vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+            );
+        }
+    }
+
+    Err(DmaBufImportError::NotKernelDmaBuf)
 }
 
 unsafe fn import_external_fd_with_type(
@@ -757,6 +784,50 @@ mod tests {
         assert!(
             !is_kernel_dmabuf_fd(&fd),
             "memfd_create(\"dmabuf\") must NEVER pass is_kernel_dmabuf_fd"
+        );
+    }
+
+    #[test]
+    fn non_kernel_fd_rejected_by_default_without_opaque_fallback() {
+        let engine = unsafe {
+            crate::vulkan_engine::VulkanGlassEngine::new(
+                64,
+                64,
+                crate::vulkan_engine::Atmosphere::GalleryDark,
+                &[],
+                false,
+            )
+        };
+        let raw = unsafe { libc::memfd_create(c"not-a-dmabuf".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw >= 0, "memfd_create failed");
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let bogus = DmaBufBufferData {
+            width: 64,
+            height: 64,
+            format: DRM_FORMAT_ARGB8888,
+            flags: 0,
+            planes: vec![DmaBufPlane {
+                fd,
+                plane_idx: 0,
+                offset: 0,
+                stride: 256,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+            }],
+        };
+        let err = unsafe {
+            import_dmabuf_to_vulkan(
+                &engine.instance,
+                engine.phys_dev,
+                &engine.device,
+                engine.hw_caps.has_drm_modifiers,
+                &bogus,
+            )
+        }
+        .err()
+        .expect("non-kernel memfd must be rejected by default without OPAQUE_FD fallback");
+        assert!(
+            matches!(err, DmaBufImportError::NotKernelDmaBuf),
+            "expected NotKernelDmaBuf, got {err:?}"
         );
     }
 }
